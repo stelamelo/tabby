@@ -580,6 +580,65 @@
       padding: 14px;
     }
 
+    .cleanup-bar[hidden],
+    .cleanup-bar [hidden] {
+      display: none;
+    }
+
+    .cleanup-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    #archive-panel .cleanup-actions {
+      border-bottom: none;
+      border-top: 1px solid var(--border);
+    }
+
+    .btn-primary {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+
+    .cleanup-section {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--text-dim);
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      padding: 10px 14px 4px;
+    }
+
+    .cleanup-row {
+      justify-content: flex-start;
+      cursor: pointer;
+    }
+
+    .cleanup-row input {
+      accent-color: var(--accent);
+      flex-shrink: 0;
+    }
+
+    .cleanup-title {
+      display: block;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .history-info {
+      flex: 1;
+    }
+
+    .settings-row-spaced {
+      margin-top: 8px;
+    }
+
     .session-info {
       display: flex;
       flex-direction: column;
@@ -1019,6 +1078,7 @@
         <div class="onboarding-title">Your data stays on this device</div>
         <ul class="disclosure-list">
           <li><strong>Snapshots of your open tabs:</strong> addresses, titles, windows and groups, so you can go back to an earlier session. Older snapshots are deleted automatically after about a week.</li>
+          <li><strong>Tabs you archive:</strong> address, title and group, until you reopen or delete them.</li>
           <li><strong>When you last used each tab:</strong> to know which tabs are idle. Kept in memory and cleared when Chrome closes.</li>
           <li><strong>Which groups and sleeping tabs are Tabby's:</strong> so it never changes your own groups. Also cleared when Chrome closes.</li>
           <li><strong>Your settings.</strong></li>
@@ -1040,6 +1100,17 @@
         <button class="btn-consent-decline" id="consent-decline">No thanks</button>
         <button class="btn-onboarding-next" id="consent-allow">Allow</button>
       </div>
+    </div>
+  </div>
+
+  <div class="session-bar cleanup-bar" id="cleanup-bar" hidden>
+    <div class="session-info">
+      <div class="session-label">Clean up</div>
+      <div class="session-meta" id="cleanup-meta"></div>
+    </div>
+    <div class="session-actions">
+      <button class="btn-restore" id="btn-archive" hidden>Archive</button>
+      <button class="btn-restore" id="btn-cleanup" hidden>Review</button>
     </div>
   </div>
 
@@ -1067,6 +1138,33 @@
     <div class="history-list" id="history-list"></div>
   </div>
 
+  <div id="cleanup" class="settings hidden">
+    <header class="header">
+      <div class="header-left"><h1>Clean up</h1></div>
+      <button class="btn-restore" id="cleanup-close">Done</button>
+    </header>
+    <div class="cleanup-actions">
+      <div class="session-meta" id="cleanup-status">Archived tabs are closed and kept here, searchable, until you reopen or delete them.</div>
+      <button class="btn-restore btn-primary" id="cleanup-archive">Archive</button>
+    </div>
+    <div class="history-list" id="cleanup-list"></div>
+  </div>
+
+  <div id="archive-panel" class="settings hidden">
+    <header class="header">
+      <div class="header-left"><h1>Archive</h1></div>
+      <button class="btn-restore" id="archive-close">Done</button>
+    </header>
+    <div class="search-wrap">
+      <input type="text" id="archive-search" placeholder="Search archived tabs" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="history-list" id="archive-list"></div>
+    <div class="cleanup-actions">
+      <span></span>
+      <button class="btn-restore" id="archive-clear">Clear archive</button>
+    </div>
+  </div>
+
   <div id="changes" class="settings hidden">
     <header class="header">
       <div class="header-left"><h1>Recent changes</h1></div>
@@ -1088,6 +1186,17 @@
           <select id="setting-hibernate-after"></select>
         </div>
         <div class="settings-hint" id="setting-hibernate-hint" hidden>Turn on data storage below to use auto-sleep.</div>
+      </section>
+      <section>
+        <div class="settings-section-title">Clean up</div>
+        <div class="settings-row">
+          <label for="setting-stale-days">Suggest closing tabs unused for</label>
+          <select id="setting-stale-days"></select>
+        </div>
+        <div class="settings-row settings-row-spaced">
+          <label for="setting-digest-frequency">Show the count on Tabby's icon</label>
+          <select id="setting-digest-frequency"></select>
+        </div>
       </section>
       <section>
         <div class="settings-section-title">Auto-group by task (experimental)</div>

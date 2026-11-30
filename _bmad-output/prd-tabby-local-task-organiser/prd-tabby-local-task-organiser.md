@@ -234,6 +234,8 @@ Saved for epic: never write a snapshot that is a strict subset taken within 60 s
 
 A weekly (configurable) digest of stale tabs and duplicates with one-click archive, plus a searchable archive with restore. Done when UJ-3 works end to end and INV-4 is tested. Moves OKR-4, OKR-2. Effort: medium. Needs E02's storage layout and eviction.
 
+**Status 2026-12-01:** R1 to R6 implemented on branch `e03-declutter` (stacked on `e01-prototype` and `inv3-undo`), pending owner's manual check. Decisions: staleness from `tab.lastAccessed` (OQ-15), with options of 3, 7, 14 or 30 days, default 7; pinned, active, audible and non-web tabs are never suggested; a tab reopened by Tabby's restore keeps its snapshot age until the user opens it. Duplicates (OQ-14): same URL after dropping the fragment, `utm_*` and a fixed list of click IDs (fbclid, gclid, msclkid and similar), ignoring parameter order and a trailing slash; generic names such as `ref` stay, and www/bare hosts stay apart; the copy kept is the active, then pinned, then audible, then most recently used one. The digest is a bar in the popup; the icon badge shows the count at most once per period (weekly default, daily or never), cleared when the digest is opened. Archive: worker-only writes through one queue, INV-4 enforced by writing, reading back and closing only confirmed tabs, own cap of 2000 entries and 900 KB next to the 7 MB snapshot budget (QB-3); archiving is in the undo log and undoing reopens tabs with their groups. No premium gating yet: OQ-10 is open and the archive is one module, so gating is a check at its entry points. INV-4 is tested with faults injected into the worker (write rejected, write silently lost). Disclosure gained an archive line while CONSENT_VERSION stays 1: neither consent text has shipped. If 0.2.0 is published before E03, bump CONSENT_VERSION when E03 ships.
+
 ### E04 Hibernation rules (later)
 
 User timer, keep-awake and sleep-fast site rules, sleep a whole group, respect `autoDiscardable`. Done when a rule set survives restart and INV-7 is tested. Moves OKR-5 indirectly. Effort: small. Needs E01 for group-level rules.
@@ -294,7 +296,7 @@ The template keeps detailed requirements in each epic's own PRD. The brief for t
 |---|---|---|---|---|
 | OQ-12 | Exact lineage thresholds (descendant count, time window) | E01 dogfood | Owner | Before E01 build |
 | OQ-13 | Snapshot diffing format (full copies vs deltas) to fit QB-3. Resolved 2026-11-30: full copies, see E02 status | E02 design | Owner | Before E02 build |
-| OQ-14 | Duplicate URL normalisation rules | E03 | Owner | Before E03 build |
+| OQ-14 | Duplicate URL normalisation rules. Settled 2026-12-01, see E03 status | E03 | Claude | Settled |
 | OQ-15 | Where "last activated" lives for E03-R1 staleness. Since 2026-11-30 `tabAccessTimes` is in `storage.session` (cleared when the browser closes) because tab IDs are reused across browser sessions, so it cannot measure days. Options: Chrome's `tab.lastAccessed`, or a separate persistent record keyed by URL, not tab ID, with its own eviction under QB-3 and a privacy policy entry. **Spike 2026-12-01 (Chrome 158 for Testing, session restore):** `tab.lastAccessed` survives a restart; background tabs came back with their pre-restart value, the tab restored in front got a fresh one. Settled for E03: use `tab.lastAccessed`, and carry it in snapshots so tabs reopened by Tabby's restore keep their age | E03 design | Claude | Settled |
 
 | Risk | Impact | What is being done |

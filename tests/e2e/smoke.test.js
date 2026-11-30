@@ -60,8 +60,15 @@ async function launch(userDataDir) {
     return worker.evaluate(fn, ...args);
   };
 
-  const openPopup = async () => {
+  // nowOffsetMs moves the popup's clock forward, so tabs can look days old.
+  const openPopup = async ({ nowOffsetMs = 0 } = {}) => {
     const popup = await browser.newPage();
+    if (nowOffsetMs) {
+      await popup.evaluateOnNewDocument(offset => {
+        const realNow = Date.now.bind(Date);
+        Date.now = () => realNow() + offset;
+      }, nowOffsetMs);
+    }
     popup.on("pageerror", e => consoleErrors.push(`popup: ${e.message}`));
     popup.on("console", m => { if (m.type() === "error") consoleErrors.push(`popup: ${m.text()}`); });
     await popup.goto(`chrome-extension://${extId}/popup.html`);
@@ -218,13 +225,16 @@ async function taskGroupingScenario() {
       for (const i of links) await clickLink(page, i);
       return page;
     };
+    // A tab still loading may only have pendingUrl.
     const tabIdsByPath = () => evalWorker(async () => Object.fromEntries(
-      (await chrome.tabs.query({})).filter(t => t.url.startsWith("http")).map(t => [new URL(t.url).pathname, t.id])));
+      (await chrome.tabs.query({})).map(t => [t.url || t.pendingUrl || "", t.id])
+        .filter(([url]) => url.startsWith("http")).map(([url, id]) => [new URL(url).pathname, id])));
     const groupsNow = () => evalWorker(async () => {
       const gs = await chrome.tabGroups.query({});
       return Promise.all(gs.map(async g => ({
         id: g.id, title: g.title, color: g.color,
-        paths: (await chrome.tabs.query({ groupId: g.id })).map(t => new URL(t.url).pathname).sort(),
+        paths: (await chrome.tabs.query({ groupId: g.id }))
+          .map(t => t.url || t.pendingUrl || "").filter(Boolean).map(u => new URL(u).pathname).sort(),
       })));
     });
     const stats = async () => (await local("prototype.taskGroupStats"))["prototype.taskGroupStats"];
@@ -344,6 +354,137 @@ async function taskGroupingScenario() {
   }
 }
 
+// ─── Scenario 4: clean-up digest and archive (E03, UJ-3) ──────────────────────
+
+async function cleanupScenario() {
+  const { browser, evalWorker, openPopup, local } = await launch();
+  try {
+    await evalWorker(async base => {
+      await chrome.storage.local.set({
+        consent: { status: "granted", version: 1, decidedAt: Date.now() }, onboardingComplete: true,
+      });
+      for (const p of ["/idle1", "/idle2", "/dup", "/g1", "/g2"]) await chrome.tabs.create({ url: base + p, active: false });
+      await new Promise(r => setTimeout(r, 300));
+      await chrome.tabs.create({ url: `${base}/dup?utm_source=newsletter#top`, active: false });
+      const tabs = await chrome.tabs.query({ url: `${base}/g*` });
+      const gid = await chrome.tabs.group({ tabIds: tabs.map(t => t.id) });
+      await chrome.tabGroups.update(gid, { title: "Perf", color: "red" });
+      // Any change to the clean-up settings recomputes the badge.
+      await chrome.storage.local.set({ "settings.digestFrequency": "weekly" });
+    }, BASE);
+    await sleep(800);
+    const badge = () => evalWorker(() => chrome.action.getBadgeText({}));
+    check("the icon badge counts the duplicate before any tab is old enough", await badge() === "1", await badge());
+
+    const webTabs = () => evalWorker(async () =>
+      (await chrome.tabs.query({})).map(t => t.url || t.pendingUrl || "")
+        .filter(u => u.startsWith("http")).map(u => new URL(u).pathname).sort());
+    const archived = async () => (await local("archive")).archive ?? [];
+
+    // Eight days later, as far as the popup can tell.
+    const popup = await openPopup({ nowOffsetMs: 8 * 24 * 60 * 60 * 1000 });
+    await popup.waitForSelector("#cleanup-bar:not([hidden])");
+    const meta = await popup.$eval("#cleanup-meta", el => el.textContent);
+    check("the popup offers the clean-up", meta === "5 idle, 1 duplicate", meta);
+
+    await popup.click("#btn-cleanup");
+    await popup.waitForSelector("#cleanup:not(.hidden)");
+    await sleep(500);
+    check("opening the digest clears the badge until next week", await badge() === "", await badge());
+    const listed = await popup.$$eval(".cleanup-pick", els => els.length);
+    check("the digest lists every tab it counted, all picked", listed === 6, `${listed} rows`);
+
+    // INV-4, fault injected in the worker: archive writes that fail, or that
+    // report success but store nothing, must leave every tab open.
+    const breakArchiveWrites = mode => evalWorker(m => {
+      const local = chrome.storage.local;
+      globalThis.realSet ??= local.set.bind(local);
+      local.set = items => {
+        if (!("archive" in items)) return globalThis.realSet(items);
+        return m === "reject" ? Promise.reject(new Error("QUOTA_BYTES quota exceeded")) : Promise.resolve();
+      };
+    }, mode);
+    const fixArchiveWrites = () => evalWorker(() => { chrome.storage.local.set = globalThis.realSet; });
+    const archiveAndRead = async () => {
+      await popup.$eval("#cleanup-status", el => { el.textContent = ""; });
+      await popup.click("#cleanup-archive");
+      await popup.waitForFunction(() => /\S/.test(document.querySelector("#cleanup-status").textContent));
+      return popup.$eval("#cleanup-status", el => el.textContent);
+    };
+
+    await breakArchiveWrites("reject");
+    const rejected = await archiveAndRead();
+    check("INV-4: when the archive write fails, no tab is closed",
+      /no tab was closed/.test(rejected) && (await webTabs()).length === 6, rejected);
+
+    await breakArchiveWrites("lose");
+    const lost = await archiveAndRead();
+    check("INV-4: when the entries are not there on read-back, no tab is closed",
+      /Nothing archived: 6 could not be saved/.test(lost) && (await webTabs()).length === 6, lost);
+    await fixArchiveWrites();
+
+    await popup.click("#cleanup-archive");
+    await popup.waitForFunction(() => /^Archived/.test(document.querySelector("#cleanup-status").textContent));
+    const entries = await archived();
+    check("one click archives the digest and closes those tabs",
+      (await webTabs()).length === 0 && entries.length === 6, `${entries.length} archived, open: ${await webTabs()}`);
+    check("archived tabs keep the group they were in",
+      entries.filter(e => e.groupName === "Perf" && e.groupColor === "red").length === 2);
+
+    // Undo puts them back, the group included.
+    await popup.click("#cleanup-close");
+    await popup.waitForSelector("#undo-bar:not([hidden])");
+    await popup.click("#undo-action");
+    await popup.waitForFunction(() => /Undone|Nothing/.test(document.querySelector("#undo-text").textContent));
+    const perf = await evalWorker(async () => {
+      const [g] = await chrome.tabGroups.query({ title: "Perf" });
+      return g ? { color: g.color, tabs: (await chrome.tabs.query({ groupId: g.id })).length } : null;
+    });
+    check("undoing the archive reopens the tabs and their group",
+      (await webTabs()).length === 6 && (await archived()).length === 0 && perf?.color === "red" && perf?.tabs === 2,
+      JSON.stringify(perf));
+
+    // Archive again, then use the archive: search, reopen a group, delete, clear.
+    await popup.click("#btn-cleanup");
+    await popup.waitForSelector("#cleanup:not(.hidden)");
+    await popup.click("#cleanup-archive");
+    await popup.waitForFunction(() => /^Archived/.test(document.querySelector("#cleanup-status").textContent));
+    await popup.click("#cleanup-close");
+    await popup.waitForSelector("#btn-archive:not([hidden])");
+    await popup.click("#btn-archive");
+    await popup.waitForSelector("#archive-panel:not(.hidden)");
+    await popup.type("#archive-search", "g1");
+    const found = await popup.$$eval("#archive-list .history-row", rows => rows.map(r => r.innerText));
+    check("the archive is searchable by title and URL", found.length === 1 && /g1/.test(found[0]), found.join(" | "));
+
+    await popup.click('#archive-list .history-row button[data-act="group"]');
+    await sleep(1000);
+    const reopened = await evalWorker(async () => {
+      const [g] = await chrome.tabGroups.query({ title: "Perf" });
+      return g ? (await chrome.tabs.query({ groupId: g.id }))
+        .map(t => new URL(t.url || t.pendingUrl).pathname).sort() : null;
+    });
+    check("a whole archived group reopens as a group",
+      reopened?.join() === "/g1,/g2" && (await archived()).length === 4, JSON.stringify(reopened));
+
+    await popup.click("#archive-search", { clickCount: 3 });
+    await popup.keyboard.press("Backspace");
+    await sleep(200);
+    await popup.click('#archive-list .history-row button[data-act="delete"]');
+    await sleep(500);
+    check("an archived tab can be deleted on its own", (await archived()).length === 3);
+
+    await popup.click("#archive-clear");
+    const armed = await popup.$eval("#archive-clear", el => el.textContent);
+    await popup.click("#archive-clear");
+    await sleep(500);
+    check("clearing the archive asks once, then empties it",
+      armed === "Delete all 3?" && (await archived()).length === 0, armed);
+  } finally {
+    await browser.close();
+  }
+}
+
 // ─── Scenario 3: quit Chrome, start it again, restore the previous session ───
 
 async function restartScenario() {
@@ -450,7 +591,7 @@ async function restartScenario() {
 // ─── Run ──────────────────────────────────────────────────────────────────────
 
 // SCENARIO=taskGroupingScenario runs one scenario while working on it.
-const scenarios = [firstRunScenario, taskGroupingScenario, restartScenario]
+const scenarios = [firstRunScenario, taskGroupingScenario, cleanupScenario, restartScenario]
   .filter(s => !process.env.SCENARIO || s.name === process.env.SCENARIO);
 
 for (const scenario of scenarios) {

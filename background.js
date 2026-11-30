@@ -10,8 +10,16 @@ import {
   COLLECTED_SESSION_KEYS,
   STARTUP_WARMUP_MS,
   STORAGE_KEYS,
+  addToArchive,
   addToStats,
+  badgeText,
+  buildArchiveEntries,
+  buildDigest,
   buildSessionPayload,
+  confirmArchived,
+  isDigestDue,
+  removeFromArchive,
+  resolveStaleDays,
   emptyTaskGroupStats,
   emptyTaskState,
   forgetTab,
@@ -131,6 +139,7 @@ function serializedSessionMap(key) {
 
 const updateAccessTimes    = serializedSessionMap(STORAGE_KEYS.accessTimes);
 const updateTabbyDiscarded = serializedSessionMap(STORAGE_KEYS.tabbyDiscarded);
+const updateRestoredAges   = serializedSessionMap(STORAGE_KEYS.restoredAges);
 
 function recordAccess(tabId) {
   updateAccessTimes(times => { times[tabId] = Date.now(); });
@@ -152,6 +161,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   updateAccessTimes(times => { delete times[tabId]; });
   updateTabbyDiscarded(ids => { delete ids[tabId]; });
+  updateRestoredAges(ages => { delete ages[tabId]; });
 });
 
 // ─── Hibernation ──────────────────────────────────────────────────────────────
@@ -181,6 +191,9 @@ const MESSAGE_HANDLERS = {
   "tabby:restore": message => restoreSnapshot(message.snapshotId),
   "tabby:log-action": async message => ({ action: await logAction(message.action) }),
   "tabby:undo": message => undoAction(message),
+  "tabby:archive": message => archiveTabs(message.tabIds),
+  "tabby:unarchive": message => unarchive(message.entryIds, { regroup: Boolean(message.regroup) }),
+  "tabby:archive-delete": message => deleteArchiveEntries(message.entryIds ?? null),
 };
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -213,6 +226,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     runHibernationCheck();
     saveSession();
     runTaskGroupingCheck();
+    updateDigestBadge();
   }
 });
 
@@ -351,7 +365,18 @@ async function restoreSnapshot(snapshotId) {
     tabCount += tabIds.length;
     // Older Chrome versions give a discarded tab a new ID; a failed discard
     // keeps the one it had.
-    restoredIds.push(tabIds[0], ...tabIds.slice(1).map((id, i) => results[i]?.id ?? id));
+    const windowIds = [tabIds[0], ...tabIds.slice(1).map((id, i) => results[i]?.id ?? id)];
+    restoredIds.push(...windowIds);
+
+    // E03: until the user opens a restored tab, the clean-up digest uses the
+    // age it had in the snapshot instead of the time it was reopened.
+    const restoredAt = Date.now();
+    await updateRestoredAges(ages => {
+      windowIds.forEach((id, i) => {
+        const lastAccessed = win.tabs[i].lastAccessed;
+        if (lastAccessed) ages[id] = { lastAccessed, restoredAt };
+      });
+    });
   }
 
   await chrome.storage.session.set({ [STORAGE_KEYS.lastRestored]: snapshotId });
@@ -446,6 +471,13 @@ async function undoAction(message) {
   if (!isValidAction(action)) return { error: "That change can no longer be undone." };
   if (action.undoneAt) return { ungrouped: 0, woken: 0, closed: 0 };
 
+  if (action.kind === "archive") {
+    const result = await unarchive(action.entryIds, { regroup: true });
+    if (result.error) return result;
+    if (action.id) await updateUndoLog(log => markActionUndone(log, action.id, Date.now()));
+    return { ungrouped: 0, woken: 0, closed: 0, reopened: result.opened };
+  }
+
   const plan = planUndo(action, await chrome.tabs.query({}));
   if (!isEmptyUndoPlan(plan)) {
     if (plan.ungroup.length > 0) {
@@ -465,6 +497,144 @@ async function undoAction(message) {
   if (action.id) await updateUndoLog(log => markActionUndone(log, action.id, Date.now()));
   return { ungrouped: plan.ungroup.length, woken: plan.wake.length, closed: plan.close.length };
 }
+
+// ─── Archive and clean-up digest (E03) ────────────────────────────────────────
+// Every archive read-modify-write goes through one queue, so archiving from
+// the popup, reopening and undo cannot drop each other's entries.
+
+let archiveQueue = Promise.resolve();
+
+function withArchive(job) {
+  const run = archiveQueue.then(job);
+  archiveQueue = run.catch(err => console.error("archive error:", err));
+  return run;
+}
+
+async function readArchive() {
+  const store = await chrome.storage.local.get(STORAGE_KEYS.archive);
+  return store[STORAGE_KEYS.archive] ?? [];
+}
+
+// INV-4: a tab is closed only after its entry has been written and read back.
+// A tab whose entry is not confirmed stays open, whatever the reason.
+function archiveTabs(tabIds) {
+  return withArchive(async () => {
+    if (!(await isCollectionAllowed())) return { error: "Turn on data storage in settings to use the archive." };
+
+    // Live tabs, not what the popup showed: a tab may have navigated since.
+    const live = (await Promise.all((tabIds ?? []).map(id => chrome.tabs.get(id).catch(() => null))))
+      .filter(t => t && isWebUrl(t.url));
+    if (live.length === 0) return { archived: 0, kept: 0 };
+
+    const groups = new Map((await chrome.tabGroups.query({})).map(g => [g.id, g]));
+    const entries = buildArchiveEntries(live, groups, {
+      now: Date.now(), batchId: crypto.randomUUID(), makeId: () => crypto.randomUUID(),
+    });
+
+    try {
+      if (!(await isCollectionAllowed())) return { error: "Data storage was turned off." };
+      await chrome.storage.local.set({ [STORAGE_KEYS.archive]: addToArchive(await readArchive(), entries) });
+    } catch (err) {
+      return { error: `Could not save the archive, so no tab was closed (${err.message ?? err}).` };
+    }
+
+    const confirmed = new Set(confirmArchived(await readArchive(), entries));
+    // buildArchiveEntries keeps one entry per live tab, in order.
+    const closeIds = live.filter((_, i) => confirmed.has(entries[i].id)).map(t => t.id);
+    // One by one: removing a list fails as a whole if the user closed one of
+    // the tabs meanwhile. Its entry stays archived either way.
+    const closed = await Promise.allSettled(closeIds.map(id => chrome.tabs.remove(id)));
+
+    const action = confirmed.size > 0
+      ? await logAction({ kind: "archive", entryIds: [...confirmed] })
+      : null;
+    updateDigestBadge();
+    const closedCount = closed.filter(r => r.status === "fulfilled").length;
+    return { archived: confirmed.size, kept: live.length - confirmed.size, closed: closedCount, action };
+  });
+}
+
+// Reopens archived entries in the last focused window and takes them out of
+// the archive. With regroup, entries archived from the same group together
+// come back as that group, with its name and color.
+function unarchive(entryIds, { regroup }) {
+  return withArchive(async () => {
+    const archive = await readArchive();
+    const wanted = new Set(entryIds ?? []);
+    const entries = archive.filter(e => wanted.has(e.id));
+    if (entries.length === 0) return { opened: 0 };
+
+    let windowId = (await chrome.windows.getLastFocused({ windowTypes: ["normal"] }).catch(() => null))?.id;
+    if (windowId === undefined) windowId = (await chrome.windows.create({ focused: true })).id;
+
+    const opened = [];
+    for (const entry of entries) {
+      const tab = await chrome.tabs.create({ windowId, url: entry.url, active: false });
+      opened.push({ entry, tabId: tab.id });
+    }
+
+    if (regroup) {
+      const byGroup = new Map();
+      for (const { entry, tabId } of opened) {
+        if (entry.groupName === null) continue;
+        const key = `${entry.batchId}|${entry.groupName}|${entry.groupColor}`;
+        if (!byGroup.has(key)) byGroup.set(key, { entry, tabIds: [] });
+        byGroup.get(key).tabIds.push(tabId);
+      }
+      for (const { entry, tabIds } of byGroup.values()) {
+        const groupId = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
+        await chrome.tabGroups.update(groupId, {
+          title: entry.groupName, ...(entry.groupColor && { color: entry.groupColor }),
+        });
+      }
+    }
+
+    await chrome.storage.local.set({
+      [STORAGE_KEYS.archive]: removeFromArchive(await readArchive(), entries.map(e => e.id)),
+    });
+    return { opened: opened.length };
+  });
+}
+
+// entryIds null clears the whole archive (E03-R6).
+function deleteArchiveEntries(entryIds) {
+  return withArchive(async () => {
+    const archive = await readArchive();
+    const next = entryIds === null ? [] : removeFromArchive(archive, entryIds);
+    await chrome.storage.local.set({ [STORAGE_KEYS.archive]: next });
+    return { deleted: archive.length - next.length };
+  });
+}
+
+// E03-R3: the icon shows how many tabs the digest would clean up, at most
+// once per period (weekly by default), until the user opens the digest. No
+// system notifications.
+async function updateDigestBadge() {
+  let text = "";
+  if (await isCollectionAllowed()) {
+    const [local, session, tabs] = await Promise.all([
+      chrome.storage.local.get([STORAGE_KEYS.staleDays, STORAGE_KEYS.digestFrequency, STORAGE_KEYS.digestSeenAt]),
+      chrome.storage.session.get(STORAGE_KEYS.restoredAges),
+      chrome.tabs.query({ windowType: "normal" }),
+    ]);
+    const now = Date.now();
+    if (isDigestDue({ frequency: local[STORAGE_KEYS.digestFrequency], seenAt: local[STORAGE_KEYS.digestSeenAt], now })) {
+      const digest = buildDigest(tabs, {
+        staleDays: resolveStaleDays(local[STORAGE_KEYS.staleDays]),
+        now,
+        restoredAges: session[STORAGE_KEYS.restoredAges] ?? {},
+      });
+      text = badgeText(digest.count);
+    }
+  }
+  await chrome.action.setBadgeBackgroundColor({ color: "#7f77dd" });
+  await chrome.action.setBadgeText({ text });
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  const watched = [STORAGE_KEYS.consent, STORAGE_KEYS.staleDays, STORAGE_KEYS.digestFrequency, STORAGE_KEYS.digestSeenAt];
+  if (area === "local" && watched.some(key => key in changes)) updateDigestBadge();
+});
 
 // ─── Task grouping (E01 prototype) ────────────────────────────────────────────
 // Off by default, behind "Auto-group by task (experimental)" in the settings.

@@ -27,7 +27,9 @@ The first time you open Tabby, it shows what it stores and asks for your permiss
 Tabby stores the following data exclusively in your browser's local storage (`chrome.storage.local`):
 
 - **Tab snapshots**: URLs, titles, windows and tab groups (name and color) of your open tabs, saved as you browse so you can restore an earlier session. Tabby keeps the 20 most recent snapshots, the last one of each of your 5 most recent browser sessions and the last one of each of the past 7 days, and deletes the rest automatically.
-- **Settings**: your hibernation threshold preference (default: 30 minutes) and whether auto-grouping by task is on (default: off).
+- **Archive**: tabs you choose to archive from the clean-up list (address, title, the name and color of the group they were in, and when you archived them). Archived tabs are kept until you reopen or delete them; past 2,000 entries the oldest are removed. The archive can be searched, and cleared at any time from Tabby.
+- **Last used time in snapshots**: snapshots also note when each tab was last used, so a tab reopened from a snapshot is not mistaken for one you just used.
+- **Settings**: your hibernation threshold preference (default: 30 minutes), when a tab counts as unused for the clean-up (default: 7 days), how often the clean-up count shows on Tabby's icon (default: weekly), when you last looked at it, and whether auto-grouping by task is on (default: off).
 - **Auto-grouping counts**: if you turn on auto-grouping by task, Tabby counts how many groups it created, how many you kept, renamed, recolored, pulled tabs out of or ungrouped, and what share of your tabs sit in groups. Only the numbers are kept, never which tabs, pages or sites they refer to. They are shown in Tabby's settings.
 - **Onboarding status and consent choice**: whether you have completed the first-run screens, and whether you allowed storage. These are kept even if you say no, so Tabby does not ask again every time.
 
@@ -35,7 +37,7 @@ Tabby also keeps the time each tab was last accessed, used to decide which tabs 
 
 While auto-grouping by task is on, Tabby also notes, for each tab, which tab opened it and when, and which of its groups each tab belongs to. That is how it knows which tabs belong to the same task and which tabs you took out of a group, so it never puts them back. These records hold tab and group IDs and times only, no URLs or titles, and are held in memory the same way.
 
-To let you undo what it does, Tabby also keeps a list of its last 20 changes in this browser session (which tabs it grouped, put to sleep or reopened, by tab and group ID, plus the group names it gave). It is held in memory the same way and cleared when you close the browser.
+When Tabby reopens tabs from a snapshot, it remembers for each of them when you had last used it, until you open it again. To let you undo what it does, Tabby also keeps a list of its last 20 changes in this browser session (which tabs it grouped, put to sleep or reopened, by tab and group ID, plus the group names it gave). It is held in memory the same way and cleared when you close the browser.
 
 This data never leaves your device and is deleted automatically when you uninstall the extension.
 

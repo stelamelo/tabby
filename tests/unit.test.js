@@ -56,6 +56,22 @@ import {
   markActionUndone,
   planUndo,
   recordAction,
+  ARCHIVE_LIMITS,
+  DEFAULT_STALE_DAYS,
+  addToArchive,
+  archivedGroupOf,
+  badgeText,
+  buildArchiveEntries,
+  buildDigest,
+  confirmArchived,
+  effectiveLastAccessed,
+  findDuplicates,
+  isDigestDue,
+  normalizeUrlForDuplicates,
+  removeFromArchive,
+  resolveDigestFrequency,
+  resolveStaleDays,
+  searchArchive,
 } from "../lib/core.js";
 
 // ─── Test runner ──────────────────────────────────────────────────────────────
@@ -1109,6 +1125,191 @@ test("change times read as minutes, then as the time of day", () => {
 
 test("the undo log is deleted with the rest when consent is withdrawn", () => {
   assert(COLLECTED_SESSION_KEYS.includes(STORAGE_KEYS.undoLog));
+});
+
+// ─── Clean-up digest (E03) ────────────────────────────────────────────────────
+
+console.log("\nclean-up digest");
+
+const DIGEST_DAY = 24 * 60 * 60 * 1000;
+const T0 = Date.UTC(2026, 11, 1, 9, 0);
+
+function idleTab(id, idleDays, opts = {}) {
+  return { id, url: `https://site${id}.com/`, title: `Tab ${id}`, pinned: false, active: false, audible: false,
+    groupId: -1, lastAccessed: T0 - idleDays * DIGEST_DAY, ...opts };
+}
+
+test("duplicate URLs match without fragment, tracking parameters, parameter order or trailing slash", () => {
+  const base = normalizeUrlForDuplicates("https://shop.com/item/42?color=red&size=m");
+  assertEqual(normalizeUrlForDuplicates("https://shop.com/item/42/?size=m&color=red&utm_source=x&fbclid=abc#reviews"), base);
+});
+
+test("parameters that change the page keep URLs apart", () => {
+  assert(normalizeUrlForDuplicates("https://github.com/o/r?ref=main") !==
+         normalizeUrlForDuplicates("https://github.com/o/r?ref=dev"));
+  assert(normalizeUrlForDuplicates("https://www.example.com/") !== normalizeUrlForDuplicates("https://example.com/"),
+    "www and bare hosts can be different sites");
+});
+
+test("non-web pages are never duplicates", () => {
+  assertNull(normalizeUrlForDuplicates("chrome://settings/"));
+  assertNull(normalizeUrlForDuplicates("not a url"));
+});
+
+test("of a page open twice, the more recently used copy stays", () => {
+  const tabs = [idleTab(1, 3, { url: "https://a.com/x" }), idleTab(2, 1, { url: "https://a.com/x#top" })];
+  const [dup] = findDuplicates(tabs);
+  assertEqual(dup.keepId, 2);
+  assertEqual(JSON.stringify(dup.extraIds), "[1]");
+});
+
+test("the active or pinned copy of a page always stays, and a pinned copy is never suggested", () => {
+  const active = findDuplicates([idleTab(1, 30, { url: "https://a.com/", active: true }), idleTab(2, 0, { url: "https://a.com/" })]);
+  assertEqual(active[0].keepId, 1);
+  const pinned = findDuplicates([idleTab(1, 0, { url: "https://a.com/" }), idleTab(2, 9, { url: "https://a.com/", pinned: true }),
+    idleTab(3, 9, { url: "https://a.com/", pinned: true })]);
+  assert(!pinned.flatMap(d => d.extraIds).some(id => id === 2 || id === 3), JSON.stringify(pinned));
+});
+
+test("tabs idle for the chosen number of days or more are stale, oldest first", () => {
+  const digest = buildDigest([idleTab(1, 6), idleTab(2, 7), idleTab(3, 20)], { staleDays: 7, now: T0 });
+  assertEqual(JSON.stringify(digest.stale), JSON.stringify([{ id: 3, idleDays: 20 }, { id: 2, idleDays: 7 }]));
+});
+
+test("pinned, active, audible and non-web tabs are never stale", () => {
+  const tabs = [
+    idleTab(1, 30, { pinned: true }), idleTab(2, 30, { active: true }),
+    idleTab(3, 30, { audible: true }), idleTab(4, 30, { url: "chrome://history/" }),
+  ];
+  assertEqual(buildDigest(tabs, { staleDays: 7, now: T0 }).count, 0);
+});
+
+test("a tab with no last-used time is not called stale", () => {
+  assertEqual(buildDigest([idleTab(1, 0, { lastAccessed: undefined })], { staleDays: 7, now: T0 }).count, 0);
+});
+
+test("a tab both stale and duplicated is listed once, as a duplicate", () => {
+  const tabs = [idleTab(1, 30, { url: "https://a.com/" }), idleTab(2, 1, { url: "https://a.com/" })];
+  const digest = buildDigest(tabs, { staleDays: 7, now: T0 });
+  assertEqual(digest.stale.length, 0);
+  assertEqual(digest.count, 1);
+});
+
+test("a tab reopened by Tabby keeps the age it had until the user opens it", () => {
+  const restoredAt = T0 - DIGEST_DAY;
+  const ages = { 1: { lastAccessed: T0 - 12 * DIGEST_DAY, restoredAt } };
+  const untouched = idleTab(1, 0, { lastAccessed: restoredAt + 2000 });
+  assertEqual(effectiveLastAccessed(untouched, ages), T0 - 12 * DIGEST_DAY);
+  const opened = idleTab(1, 0, { lastAccessed: T0 - 60_000 });
+  assertEqual(effectiveLastAccessed(opened, ages), T0 - 60_000);
+});
+
+test("the badge is due once per period and never when switched off", () => {
+  assert(isDigestDue({ frequency: "weekly", seenAt: null, now: T0 }), "never seen counts as due");
+  assert(!isDigestDue({ frequency: "weekly", seenAt: T0 - 6 * DIGEST_DAY, now: T0 }));
+  assert(isDigestDue({ frequency: "weekly", seenAt: T0 - 7 * DIGEST_DAY, now: T0 }));
+  assert(isDigestDue({ frequency: "daily", seenAt: T0 - DIGEST_DAY, now: T0 }));
+  assert(!isDigestDue({ frequency: "off", seenAt: null, now: T0 }));
+});
+
+test("badge text is empty at zero and capped at 99+", () => {
+  assertEqual(badgeText(0), "");
+  assertEqual(badgeText(7), "7");
+  assertEqual(badgeText(140), "99+");
+});
+
+test("unknown stored settings fall back to 7 days and weekly", () => {
+  assertEqual(resolveStaleDays(5), DEFAULT_STALE_DAYS);
+  assertEqual(resolveStaleDays(14), 14);
+  assertEqual(resolveDigestFrequency("hourly").value, "weekly");
+});
+
+// ─── Archive (E03, INV-4) ─────────────────────────────────────────────────────
+
+console.log("\narchive");
+
+let nextEntryId = 0;
+const makeId = () => `e${++nextEntryId}`;
+
+test("archive entries keep URL, title and the group the tab was in", () => {
+  const groups = new Map([[5, { title: "Flamegraphs", color: "red" }]]);
+  const entries = buildArchiveEntries(
+    [idleTab(1, 9, { groupId: 5 }), idleTab(2, 9), idleTab(3, 9, { url: "chrome://settings/" })],
+    groups, { now: T0, batchId: "b1", makeId });
+  assertEqual(entries.length, 2, "only web pages can be reopened, so only they are archived");
+  assertEqual(entries[0].groupName, "Flamegraphs");
+  assertEqual(entries[0].groupColor, "red");
+  assertNull(entries[1].groupName);
+  assertEqual(entries[1].batchId, "b1");
+});
+
+test("INV-4: only entries read back from storage with the same URL count as archived", () => {
+  const entries = [{ id: "a", url: "https://a.com/" }, { id: "b", url: "https://b.com/" }];
+  assertEqual(JSON.stringify(confirmArchived([{ id: "a", url: "https://a.com/" }], entries)), '["a"]');
+  assertEqual(confirmArchived(undefined, entries).length, 0, "a failed read confirms nothing");
+  assertEqual(confirmArchived([{ id: "b", url: "https://other.com/" }], entries).length, 0);
+});
+
+test("the archive drops its oldest entries past the entry limit, never the new ones", () => {
+  const old = Array.from({ length: 5 }, (_, i) => ({ id: `old${i}`, url: "https://a.com/" }));
+  const added = [{ id: "new1" }, { id: "new2" }];
+  const next = addToArchive(old, added, { entries: 4, bytes: Infinity });
+  assertEqual(JSON.stringify(next.map(e => e.id)), '["new1","new2","old0","old1"]');
+  assertEqual(addToArchive([], added, { entries: 1, bytes: Infinity }).length, 2);
+});
+
+test("the archive drops its oldest entries past the byte budget", () => {
+  const old = Array.from({ length: 50 }, (_, i) => ({ id: `old${i}`, url: `https://a.com/${"x".repeat(100)}` }));
+  const next = addToArchive(old, [{ id: "new" }], { entries: 1000, bytes: 2000 });
+  assert(new TextEncoder().encode(JSON.stringify(next)).length <= 2000);
+  assertEqual(next[0].id, "new");
+});
+
+test("the default archive budget leaves room under QB-3 next to snapshots", () => {
+  assert(ARCHIVE_LIMITS.bytes <= 1024 * 1024);
+});
+
+test("search needs every word somewhere in the title or URL, ignoring case", () => {
+  const archive = [
+    { id: "1", title: "CPU Flamegraph for checkout", url: "https://perf.internal/a" },
+    { id: "2", title: "Flame emoji", url: "https://emoji.com/fire" },
+    { id: "3", title: "Grafana", url: "https://grafana.com/d/checkout-flamegraph" },
+  ];
+  assertEqual(JSON.stringify(searchArchive(archive, "flamegraph CHECKOUT").map(e => e.id)), '["1","3"]');
+  assertEqual(searchArchive(archive, "   ").length, 3);
+});
+
+test("a whole archived group is the entries of that group from the same batch", () => {
+  const archive = [
+    { id: "1", batchId: "b1", groupName: "Perf", groupColor: "red" },
+    { id: "2", batchId: "b1", groupName: "Perf", groupColor: "red" },
+    { id: "3", batchId: "b2", groupName: "Perf", groupColor: "red" },
+    { id: "4", batchId: "b1", groupName: null, groupColor: null },
+  ];
+  assertEqual(JSON.stringify(archivedGroupOf(archive, archive[0]).map(e => e.id)), '["1","2"]');
+  assertEqual(JSON.stringify(archivedGroupOf(archive, archive[3]).map(e => e.id)), '["4"]');
+});
+
+test("entries can be removed one by one", () => {
+  assertEqual(JSON.stringify(removeFromArchive([{ id: "a" }, { id: "b" }], ["a"]).map(e => e.id)), '["b"]');
+});
+
+test("archiving is a change that can be undone", () => {
+  assert(isValidAction({ kind: "archive", entryIds: ["e1"] }));
+  assertEqual(describeAction({ kind: "archive", entryIds: ["e1", "e2"] }), "Archived 2 tabs");
+});
+
+test("snapshots keep when each tab was last used, and restore passes it on", () => {
+  const payload = buildSessionPayload([{ id: 1, tabs: [{ url: "https://a.com/", title: "A", pinned: false, groupId: -1, lastAccessed: 123 }] }], [], 0);
+  assertEqual(payload.windows[0].tabs[0].lastAccessed, 123);
+  assertEqual(planRestore(payload).windows[0].tabs[0].lastAccessed, 123);
+});
+
+test("archive and clean-up settings are deleted with the rest when consent is withdrawn", () => {
+  for (const key of [STORAGE_KEYS.archive, STORAGE_KEYS.staleDays, STORAGE_KEYS.digestFrequency, STORAGE_KEYS.digestSeenAt]) {
+    assert(COLLECTED_LOCAL_KEYS.includes(key), key);
+  }
+  assert(COLLECTED_SESSION_KEYS.includes(STORAGE_KEYS.restoredAges));
 });
 
 // ─── Summary ─────────────────────────────────────────────────────────────────

@@ -9,8 +9,12 @@ import {
   COLLECTED_LOCAL_KEYS,
   COLLECTED_SESSION_KEYS,
   CONSENT_VERSION,
+  DIGEST_FREQUENCIES,
+  STALE_OPTIONS,
   HIBERNATE_OPTIONS,
   STORAGE_KEYS,
+  archivedGroupOf,
+  buildDigest,
   countTabs,
   describeAction,
   describeSnapshot,
@@ -28,7 +32,10 @@ import {
   migrateLegacySession,
   needsConsentDecision,
   planDomainGrouping,
+  resolveDigestFrequency,
   resolveHibernateAfterMs,
+  resolveStaleDays,
+  searchArchive,
   summarizeSnapshot,
   summarizeTaskGroupStats,
 } from "./lib/core.js";
@@ -73,6 +80,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupSettings();
   setupHistory();
   setupChanges();
+  setupCleanup();
 
   // Consent decides what the rest of the popup shows, so it loads first.
   const store = await chrome.storage.local.get([STORAGE_KEYS.consent, STORAGE_KEYS.onboardingComplete]);
@@ -169,6 +177,19 @@ function setupSettings() {
     chrome.storage.local.set({ [STORAGE_KEYS.hibernateAfterMs]: Number(select.value) });
   });
 
+  const staleSelect = document.getElementById("setting-stale-days");
+  staleSelect.innerHTML = STALE_OPTIONS
+    .map(option => `<option value="${option.days}">${escapeHtml(option.label)}</option>`).join("");
+  staleSelect.addEventListener("change", () => {
+    chrome.storage.local.set({ [STORAGE_KEYS.staleDays]: Number(staleSelect.value) });
+  });
+  const reminderSelect = document.getElementById("setting-digest-frequency");
+  reminderSelect.innerHTML = DIGEST_FREQUENCIES
+    .map(f => `<option value="${f.value}">${escapeHtml(f.label)}</option>`).join("");
+  reminderSelect.addEventListener("change", () => {
+    chrome.storage.local.set({ [STORAGE_KEYS.digestFrequency]: reminderSelect.value });
+  });
+
   const autoGroup = document.getElementById("setting-auto-group");
   autoGroup.addEventListener("change", () => {
     chrome.storage.local.set({ [STORAGE_KEYS.autoGroupEnabled]: autoGroup.checked });
@@ -195,6 +216,14 @@ async function openSettings() {
   const select = document.getElementById("setting-hibernate-after");
   select.value = String(resolveHibernateAfterMs(store[STORAGE_KEYS.hibernateAfterMs]));
   select.disabled = !consentGranted;
+
+  const cleanupStore = await chrome.storage.local.get([STORAGE_KEYS.staleDays, STORAGE_KEYS.digestFrequency]);
+  const staleSelect = document.getElementById("setting-stale-days");
+  staleSelect.value = String(resolveStaleDays(cleanupStore[STORAGE_KEYS.staleDays]));
+  staleSelect.disabled = !consentGranted;
+  const reminderSelect = document.getElementById("setting-digest-frequency");
+  reminderSelect.value = resolveDigestFrequency(cleanupStore[STORAGE_KEYS.digestFrequency]).value;
+  reminderSelect.disabled = !consentGranted;
 
   const autoGroupStore = await chrome.storage.local.get(STORAGE_KEYS.autoGroupEnabled);
   const autoGroup = document.getElementById("setting-auto-group");
@@ -256,6 +285,7 @@ async function loadTabs() {
 
     render();
     await updateStats();
+    await loadCleanup();
   } catch (err) {
     document.getElementById("tab-list").innerHTML =
       `<div class="empty">Could not load tabs.<br>${err.message}</div>`;
@@ -698,6 +728,7 @@ function describeUndoResult(result) {
     result.ungrouped ? `ungrouped ${result.ungrouped}` : null,
     result.woken ? `woke ${result.woken}` : null,
     result.closed ? `closed ${result.closed}` : null,
+    result.reopened ? `reopened ${result.reopened}` : null,
   ].filter(Boolean);
   return parts.length ? `Undone: ${parts.join(", ")}.` : "Nothing left to undo.";
 }
@@ -757,6 +788,213 @@ async function openChanges() {
   });
 
   document.getElementById("changes").classList.remove("hidden");
+}
+
+// ─── Clean-up and archive (E03) ───────────────────────────────────────────────
+// The digest is worked out here from the tabs the popup already loaded. The
+// service worker only does the archiving, so INV-4 (archive, read back, then
+// close) is enforced in one place.
+
+let digest = { stale: [], duplicates: [], count: 0 };
+let archiveEntries = [];
+
+async function loadCleanup() {
+  const bar = document.getElementById("cleanup-bar");
+  if (!consentGranted) { bar.hidden = true; return; }
+
+  const [local, session] = await Promise.all([
+    chrome.storage.local.get([STORAGE_KEYS.staleDays, STORAGE_KEYS.archive]),
+    chrome.storage.session.get(STORAGE_KEYS.restoredAges),
+  ]);
+  const staleDays = resolveStaleDays(local[STORAGE_KEYS.staleDays]);
+  digest = buildDigest(allTabs, { staleDays, now: Date.now(), restoredAges: session[STORAGE_KEYS.restoredAges] ?? {} });
+  digest.staleDays = staleDays;
+  archiveEntries = local[STORAGE_KEYS.archive] ?? [];
+
+  const dupCount = digest.duplicates.reduce((n, d) => n + d.extraIds.length, 0);
+  bar.hidden = digest.count === 0 && archiveEntries.length === 0;
+  document.getElementById("cleanup-meta").textContent = digest.count === 0
+    ? "Nothing to clean up"
+    : [digest.stale.length ? `${digest.stale.length} idle` : null, dupCount ? `${dupCount} duplicate${dupCount === 1 ? "" : "s"}` : null]
+        .filter(Boolean).join(", ");
+  document.getElementById("btn-cleanup").hidden = digest.count === 0;
+  document.getElementById("btn-archive").hidden = archiveEntries.length === 0;
+}
+
+function setupCleanup() {
+  document.getElementById("btn-cleanup").addEventListener("click", openCleanup);
+  document.getElementById("cleanup-close").addEventListener("click", closePanel("cleanup"));
+  document.getElementById("cleanup-archive").addEventListener("click", archiveSelected);
+  document.getElementById("cleanup-list").addEventListener("change", updateArchiveButton);
+  document.getElementById("btn-archive").addEventListener("click", openArchive);
+  document.getElementById("archive-close").addEventListener("click", closePanel("archive-panel"));
+  document.getElementById("archive-search").addEventListener("input", renderArchive);
+  document.getElementById("archive-clear").addEventListener("click", clearArchive);
+}
+
+function closePanel(id) {
+  return () => {
+    document.getElementById(id).classList.add("hidden");
+    loadTabs();
+  };
+}
+
+function cleanupRow(tab, note) {
+  return `
+    <label class="history-row cleanup-row">
+      <input type="checkbox" class="cleanup-pick" value="${tab.id}" checked>
+      <div class="history-info">
+        <div class="history-time cleanup-title">${escapeHtml(tab.title || tab.url)}</div>
+        <div class="history-meta">${escapeHtml(formatUrl(tab.url))} · ${escapeHtml(note)}</div>
+      </div>
+    </label>`;
+}
+
+async function openCleanup() {
+  renderCleanupList();
+  document.getElementById("cleanup-status").textContent = "";
+  document.getElementById("cleanup").classList.remove("hidden");
+
+  // E03-R3: seeing the digest clears the badge until the next period.
+  await chrome.storage.local.set({ [STORAGE_KEYS.digestSeenAt]: Date.now() });
+}
+
+function renderCleanupList() {
+  const tabsById = new Map(allTabs.map(t => [t.id, t]));
+  const staleRows = digest.stale
+    .filter(s => tabsById.has(s.id))
+    .map(s => cleanupRow(tabsById.get(s.id), `${s.idleDays} days`));
+  const dupRows = digest.duplicates.flatMap(d => d.extraIds)
+    .filter(id => tabsById.has(id))
+    .map(id => cleanupRow(tabsById.get(id), "also open in another tab"));
+
+  document.getElementById("cleanup-list").innerHTML = [
+    staleRows.length ? `<div class="cleanup-section">Not used for ${digest.staleDays}+ days</div>${staleRows.join("")}` : "",
+    dupRows.length ? `<div class="cleanup-section">Duplicates</div>${dupRows.join("")}` : "",
+  ].join("");
+  updateArchiveButton();
+}
+
+function pickedTabIds() {
+  return [...document.querySelectorAll(".cleanup-pick:checked")].map(el => Number(el.value));
+}
+
+function updateArchiveButton() {
+  const n = pickedTabIds().length;
+  const btn = document.getElementById("cleanup-archive");
+  btn.textContent = `Archive ${n} tab${n === 1 ? "" : "s"}`;
+  btn.disabled = n === 0;
+}
+
+async function archiveSelected() {
+  const btn = document.getElementById("cleanup-archive");
+  const status = document.getElementById("cleanup-status");
+  btn.disabled = true;
+  let result;
+  try {
+    result = await chrome.runtime.sendMessage({ type: "tabby:archive", tabIds: pickedTabIds() });
+  } catch (err) {
+    result = { error: String(err) };
+  }
+  if (result?.error) {
+    status.textContent = result.error;
+    btn.disabled = false;
+    return;
+  }
+  status.textContent =
+    result.kept === 0 ? `Archived ${result.archived}. Find them under Archive.`
+    : result.archived === 0 ? `Nothing archived: ${result.kept} could not be saved, so they stayed open.`
+    : `Archived ${result.archived}. ${result.kept} could not be saved and stayed open.`;
+  offerUndo(result.action);
+  // Tabs that could not be archived are still open, so they stay listed.
+  await loadTabs();
+  renderCleanupList();
+}
+
+async function openArchive() {
+  const store = await chrome.storage.local.get(STORAGE_KEYS.archive);
+  archiveEntries = store[STORAGE_KEYS.archive] ?? [];
+  document.getElementById("archive-search").value = "";
+  resetClearButton();
+  renderArchive();
+  document.getElementById("archive-panel").classList.remove("hidden");
+  document.getElementById("archive-search").focus();
+}
+
+function formatArchivedAt(at) {
+  const d = new Date(at);
+  return `${d.getDate()} ${d.toLocaleString("en", { month: "short" })}`;
+}
+
+function renderArchive() {
+  const query = document.getElementById("archive-search").value;
+  const found = searchArchive(archiveEntries, query);
+  const list = document.getElementById("archive-list");
+
+  list.innerHTML = found.length === 0
+    ? `<p class="settings-text changes-empty">${archiveEntries.length ? "No archived tab matches." : "The archive is empty."}</p>`
+    : found.map(entry => {
+      const groupSize = archivedGroupOf(archiveEntries, entry).length;
+      return `
+      <div class="history-row" data-id="${escapeHtml(entry.id)}">
+        <div class="history-info">
+          <div class="history-time cleanup-title">${escapeHtml(entry.title)}</div>
+          <div class="history-meta">${escapeHtml(formatUrl(entry.url))} · ${escapeHtml(formatArchivedAt(entry.archivedAt))}${
+            entry.groupName !== null ? ` · ${escapeHtml(entry.groupName || "Unnamed group")}` : ""}</div>
+          <div class="history-status"></div>
+        </div>
+        <div class="session-actions">
+          ${groupSize > 1 ? `<button class="btn-restore" data-act="group">Reopen group (${groupSize})</button>` : ""}
+          <button class="btn-restore" data-act="open">Reopen</button>
+          <button class="btn-restore" data-act="delete" title="Delete from archive">Delete</button>
+        </div>
+      </div>`;
+    }).join("");
+
+  list.querySelectorAll(".history-row").forEach(row => {
+    const entry = archiveEntries.find(e => e.id === row.dataset.id);
+    row.querySelectorAll("button").forEach(btn => {
+      btn.onclick = () => archiveRowAction(btn.dataset.act, entry, row);
+    });
+  });
+}
+
+async function archiveRowAction(act, entry, row) {
+  row.querySelectorAll("button").forEach(b => { b.disabled = true; });
+  const message = act === "delete"
+    ? { type: "tabby:archive-delete", entryIds: [entry.id] }
+    : act === "group"
+      ? { type: "tabby:unarchive", entryIds: archivedGroupOf(archiveEntries, entry).map(e => e.id), regroup: true }
+      : { type: "tabby:unarchive", entryIds: [entry.id], regroup: false };
+  const result = await chrome.runtime.sendMessage(message).catch(err => ({ error: String(err) }));
+  if (result?.error) {
+    row.querySelector(".history-status").textContent = result.error;
+    row.querySelectorAll("button").forEach(b => { b.disabled = false; });
+    return;
+  }
+  const store = await chrome.storage.local.get(STORAGE_KEYS.archive);
+  archiveEntries = store[STORAGE_KEYS.archive] ?? [];
+  renderArchive();
+}
+
+// Clearing everything asks once more, like restoring the same session twice.
+function resetClearButton() {
+  const btn = document.getElementById("archive-clear");
+  btn.textContent = "Clear archive";
+  btn.dataset.armed = "";
+}
+
+async function clearArchive() {
+  const btn = document.getElementById("archive-clear");
+  if (!btn.dataset.armed) {
+    btn.textContent = `Delete all ${archiveEntries.length}?`;
+    btn.dataset.armed = "1";
+    return;
+  }
+  await chrome.runtime.sendMessage({ type: "tabby:archive-delete", entryIds: null });
+  archiveEntries = [];
+  resetClearButton();
+  renderArchive();
 }
 
 // ─── History ──────────────────────────────────────────────────────────────────
