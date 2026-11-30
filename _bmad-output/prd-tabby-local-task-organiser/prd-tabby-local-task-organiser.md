@@ -209,6 +209,19 @@ Groups tabs automatically by lineage (`openerTabId` chains) and time proximity, 
 
 Saved for epic: keep "group by site" as a manual command; never move tabs into a user-owned group; tabs opened from the address bar or bookmarks start no task until a second related tab appears.
 
+**Dogfood prototype and decision criteria (agreed 2026-12-01).** Before the full build, a prototype behind "Auto-group by task (experimental)" (off by default, not published) runs in the owner's own Chrome for two weeks. It covers E01-R1 to R5 (global switch only) and counts, locally, the numbers below in Tabby's settings. Goal: find out whether grouping by opener produces groups the owner keeps without having to correct Tabby.
+
+| Signal | Measure | Target |
+|---|---|---|
+| Groups survive | Tabby groups still there 10 minutes after creation, over those kept plus those the user ungrouped (OKR-3); groups closed with their tabs are left out | 60% or more |
+| No fighting | Renames, recolors, tabs pulled out and groups ungrouped | Falling over the two weeks |
+| It organises | Share of non-pinned tabs in any group, sampled every 5 minutes (OKR-4) | 40% or more |
+| Owner wants it | Would the owner leave it on? | Yes |
+
+Outcomes: all met, build full E01 (undo from the popup per INV-3, per-window switch, never-group list, on-device naming) as release 2, 0.3.0. Groups make sense but the rule misfires: tune the thresholds or the rule and run one more week, once. Not met: drop auto-grouping, keep "group by site" as the manual command, and position Tabby on "never lose a tab" (E02, E03). Since this is one user, a pass is followed by giving the unpacked build to three to five heavy-tab colleagues before publishing.
+
+Prototype status 2026-12-01: built on branch `e01-prototype`. Known gap found while testing: Chrome gives tabs created over CDP (and possibly other non-link sources) the active tab as opener, starting at about:blank, so they read as children. Ctrl+T tabs are handled (they start as New Tab). If unrelated tabs land in groups during the dogfood, this is the first suspect; the "pulled out" count shows it.
+
 ### E02 Session time machine
 
 **Status 2026-11-30:** R1 to R7 implemented. Decisions: OQ-13 settled as full copies, not deltas (a 100-tab snapshot is about 20 KB; the retention below keeps the history near 1 MB of the 7 MB snapshot budget). Retention is the 20 newest snapshots, plus the last of each of the 5 latest browser sessions, plus the last of each of the past 7 days, with oldest-first eviction if the budget is still exceeded. A title-only change refreshes the newest entry of the same browser session instead of adding one. R3 is enforced by a 60 s warmup after Chrome starts plus the per-session retention rule. Restore runs in the service worker and puts every tab but the first per window to sleep once its URL commits. Covered by unit tests and an e2e scenario that quits and restarts Chrome on the same profile; pending the owner's manual check.
@@ -306,7 +319,7 @@ The template keeps detailed requirements in each epic's own PRD. The brief for t
 - **OQ-8 New name or tagline?** "Smart tab groups, zero effort" overclaims today; proposed "Your tabs, sorted by task. Nothing leaves your machine."
 - **OQ-9 Favicons.** Resolved and shipped 2026-11-30: the popup reads icons from Chrome's local `_favicon` cache, with the `favicon` permission added to the manifest and the privacy policy.
 - **OQ-10 Monetisation.** Reopened by OQ-1: the owner wants revenue. Local tools in this category are free [13], so the model (one-time license, freemium on E01/E03, donations) needs a decision before E03. Any license check must respect INV-1.
-- **OQ-11 Release slicing.** Resolved 2026-11-30: release 1 is E00 plus E02, release 2 is E01.
+- **OQ-11 Release slicing.** Resolved 2026-11-30: release 1 is E00 plus E02, release 2 is E01, subject to the E01 dogfood decision criteria in the epic map.
 - **OQ-15 Target users.** Is the "work profile with sync or AI disabled" segment real for you? Talking to five heavy-tab colleagues would settle it faster than any metric.
 
 ## Assumptions

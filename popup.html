@@ -720,6 +720,41 @@
       margin: 0 0 8px;
     }
 
+    .settings-row input[type="checkbox"] {
+      accent-color: var(--accent);
+      width: 14px;
+      height: 14px;
+    }
+
+    .settings-row input[type="checkbox"]:disabled {
+      opacity: 0.5;
+    }
+
+    .prototype-stats {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--bg-surface);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .prototype-stat {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .prototype-stat span:last-child {
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+    }
+
     /* ── Session bar actions ── */
     .session-actions {
       display: flex;
@@ -1026,6 +1061,21 @@
           <select id="setting-hibernate-after"></select>
         </div>
         <div class="settings-hint" id="setting-hibernate-hint" hidden>Turn on data storage below to use auto-sleep.</div>
+      </section>
+      <section>
+        <div class="settings-section-title">Auto-group by task (experimental)</div>
+        <div class="settings-row">
+          <label for="setting-auto-group">Group tabs opened from the same tab</label>
+          <input type="checkbox" id="setting-auto-group">
+        </div>
+        <p class="settings-hint">When a tab opens two or more tabs within 10 minutes, Tabby puts them in a group named after it. Rename it, recolor it or pull tabs out and Tabby leaves your change alone.</p>
+        <div class="prototype-stats" id="auto-group-stats" hidden>
+          <div class="prototype-stat"><span>Groups created</span><span id="stat-created"></span></div>
+          <div class="prototype-stat"><span>Kept past 10 minutes</span><span id="stat-kept"></span></div>
+          <div class="prototype-stat"><span>Your fixes</span><span id="stat-fixes"></span></div>
+          <div class="prototype-stat"><span>Tabs in groups</span><span id="stat-share"></span></div>
+          <p class="settings-hint" id="stat-since"></p>
+        </div>
       </section>
       <section>
         <div class="settings-section-title">Your data</div>

@@ -19,6 +19,7 @@ import {
   findPreviousSessionSnapshot,
   formatSessionTime,
   formatUrl,
+  groupedShare,
   hasConsent,
   isSleepCandidate,
   isWebUrl,
@@ -27,6 +28,7 @@ import {
   planDomainGrouping,
   resolveHibernateAfterMs,
   summarizeSnapshot,
+  summarizeTaskGroupStats,
 } from "./lib/core.js";
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -164,6 +166,17 @@ function setupSettings() {
     chrome.storage.local.set({ [STORAGE_KEYS.hibernateAfterMs]: Number(select.value) });
   });
 
+  const autoGroup = document.getElementById("setting-auto-group");
+  autoGroup.addEventListener("change", () => {
+    chrome.storage.local.set({ [STORAGE_KEYS.autoGroupEnabled]: autoGroup.checked });
+  });
+  // The service worker writes the stats, including the first time the
+  // prototype is switched on, so follow its writes while the panel is open.
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local" || !(STORAGE_KEYS.taskGroupStats in changes)) return;
+    if (!document.getElementById("settings").classList.contains("hidden")) renderTaskGroupStats();
+  });
+
   document.getElementById("btn-settings").addEventListener("click", openSettings);
   document.getElementById("settings-close").addEventListener("click", () => {
     document.getElementById("settings").classList.add("hidden");
@@ -180,6 +193,12 @@ async function openSettings() {
   select.value = String(resolveHibernateAfterMs(store[STORAGE_KEYS.hibernateAfterMs]));
   select.disabled = !consentGranted;
 
+  const autoGroupStore = await chrome.storage.local.get(STORAGE_KEYS.autoGroupEnabled);
+  const autoGroup = document.getElementById("setting-auto-group");
+  autoGroup.checked = consentGranted && autoGroupStore[STORAGE_KEYS.autoGroupEnabled] === true;
+  autoGroup.disabled = !consentGranted;
+  await renderTaskGroupStats();
+
   document.getElementById("setting-hibernate-hint").hidden = consentGranted;
   document.getElementById("settings-data-status").textContent = consentGranted
     ? "Tabby keeps snapshots of your tabs from about the last week, your settings and, until Chrome closes, when you last used each tab. All of it stays on this device."
@@ -189,6 +208,34 @@ async function openSettings() {
     : "Turn on";
 
   document.getElementById("settings").classList.remove("hidden");
+}
+
+// Prototype numbers for the E01 dogfood decision (see the PRD). Shown once
+// the prototype has been switched on at least once.
+async function renderTaskGroupStats() {
+  const store = await chrome.storage.local.get(STORAGE_KEYS.taskGroupStats);
+  const stats = store[STORAGE_KEYS.taskGroupStats];
+  const panel = document.getElementById("auto-group-stats");
+  panel.hidden = !consentGranted || !stats;
+  if (panel.hidden) return;
+
+  const summary = summarizeTaskGroupStats(stats);
+  const percent = share => `${Math.round(share * 100)}%`;
+  const tabs = await chrome.tabs.query({ windowType: "normal" });
+  const shareNow = groupedShare(tabs);
+
+  document.getElementById("stat-created").textContent = String(summary.created);
+  document.getElementById("stat-kept").textContent = summary.keepRate === null
+    ? "not yet"
+    : `${summary.kept} of ${summary.judged} (${percent(summary.keepRate)})`;
+  document.getElementById("stat-fixes").textContent =
+    `${stats.renamed} renamed, ${stats.recolored} recolored, ${stats.pulledOut} pulled out, ${stats.dissolved} ungrouped`;
+  document.getElementById("stat-share").textContent = [
+    shareNow === null ? null : `${percent(shareNow)} now`,
+    summary.averageShare === null ? null : `${percent(summary.averageShare)} average`,
+  ].filter(Boolean).join(", ") || "no tabs";
+  document.getElementById("stat-since").textContent =
+    `Counting since ${new Date(stats.since).toLocaleDateString()}. Only counts are kept, never which tabs or sites.`;
 }
 
 // ─── Load tabs ────────────────────────────────────────────────────────────────

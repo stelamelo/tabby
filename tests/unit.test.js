@@ -27,6 +27,27 @@ import {
   pruneSnapshots,
   recordSnapshot,
   summarizeSnapshot,
+  COLLECTED_LOCAL_KEYS,
+  COLLECTED_SESSION_KEYS,
+  STORAGE_KEYS,
+  TASK_GROUP_RULES,
+  addToStats,
+  emptyTaskGroupStats,
+  emptyTaskState,
+  forgetTab,
+  groupedShare,
+  isTaskCandidate,
+  markEvaluated,
+  planTaskGrouping,
+  recordGroupApplied,
+  recordGroupChange,
+  recordGroupRemoved,
+  recordMembershipChange,
+  recordTabCreated,
+  recordTaskGroup,
+  settleKeptGroups,
+  summarizeTaskGroupStats,
+  taskGroupTitle,
 } from "../lib/core.js";
 
 // ─── Test runner ──────────────────────────────────────────────────────────────
@@ -707,6 +728,292 @@ test("a tab Tabby put to sleep that has since woken up is not counted as asleep"
   const counts = countTabs([{ id: 1, discarded: false }], { 1: true });
   assertEqual(counts.asleep, 0);
   assertEqual(counts.asleepByTabby, 0);
+});
+
+// ─── Task grouping (E01 prototype) ───────────────────────────────────────────
+
+console.log("\ntask grouping");
+
+const TASK_MIN = 60 * 1000;
+const TASK_NOW = Date.UTC(2026, 11, 1, 12, 0);
+
+function webTab(id, opts = {}) {
+  return { id, windowId: 1, url: `https://site${id}.com/page`, title: `Page ${id}`, pinned: false, groupId: -1, ...opts };
+}
+
+// Builds lineage as if each tab was created `ago` ms before TASK_NOW by `opener`.
+function lineageOf(entries) {
+  let state = emptyTaskState();
+  for (const { id, opener = null, ago = 0, url = `https://site${id}.com/page` } of entries) {
+    state = recordTabCreated(state, { id, openerTabId: opener ?? undefined, pendingUrl: url }, TASK_NOW - ago);
+  }
+  return state;
+}
+
+function plan(tabId, windowTabs, state) {
+  return planTaskGrouping({ tabId, windowTabs, state, now: TASK_NOW });
+}
+
+test("a tab that opens two tabs becomes a group named after it, root first", () => {
+  const tabs = [webTab(1, { title: "INC-1234 checkout down" }), webTab(2), webTab(3)];
+  const state = lineageOf([{ id: 1 }, { id: 2, opener: 1 }, { id: 3, opener: 1 }]);
+  const action = plan(3, tabs, state);
+  assertEqual(action.type, "create");
+  assertEqual(action.title, "INC-1234 checkout down");
+  assertEqual(JSON.stringify(action.tabIds), "[1,2,3]");
+});
+
+test("a tab that opened only one tab does not start a group", () => {
+  const tabs = [webTab(1), webTab(2)];
+  const state = lineageOf([{ id: 1 }, { id: 2, opener: 1 }]);
+  assertEqual(plan(2, tabs, state).type, "none");
+});
+
+test("grandchildren count towards the task of the tab at the top of the chain", () => {
+  const tabs = [webTab(1), webTab(2), webTab(3)];
+  const state = lineageOf([{ id: 1 }, { id: 2, opener: 1 }, { id: 3, opener: 2 }]);
+  const action = plan(3, tabs, state);
+  assertEqual(action.type, "create");
+  assertEqual(JSON.stringify(action.tabIds), "[1,2,3]");
+});
+
+test("tabs opened more than ten minutes ago do not count towards a new group", () => {
+  const tabs = [webTab(1), webTab(2), webTab(3)];
+  const state = lineageOf([
+    { id: 1 }, { id: 2, opener: 1, ago: TASK_GROUP_RULES.windowMs + TASK_MIN }, { id: 3, opener: 1 },
+  ]);
+  assertEqual(plan(3, tabs, state).type, "none");
+});
+
+test("a new tab whose ancestor is in a Tabby group joins that group", () => {
+  let state = lineageOf([{ id: 1 }, { id: 2, opener: 1 }, { id: 3, opener: 1 }, { id: 4, opener: 2 }]);
+  state = recordTaskGroup(state, 50, "Task", [1, 2, 3], TASK_NOW);
+  const tabs = [webTab(1, { groupId: 50 }), webTab(2, { groupId: 50 }), webTab(3, { groupId: 50 }), webTab(4)];
+  const action = plan(4, tabs, state);
+  assertEqual(action.type, "join");
+  assertEqual(action.groupId, 50);
+  assertEqual(JSON.stringify(action.tabIds), "[4]");
+});
+
+test("a new tab whose opener is in the user's own group is left to Chrome", () => {
+  const tabs = [webTab(1, { groupId: 77 }), webTab(2), webTab(3)];
+  const state = lineageOf([{ id: 1 }, { id: 2, opener: 1 }, { id: 3, opener: 1 }]);
+  assertEqual(plan(3, tabs, state).type, "none");
+});
+
+test("a tab already in a group, put there by Chrome or the user, is not moved", () => {
+  const tabs = [webTab(1), webTab(2), webTab(3, { groupId: 77 })];
+  const state = lineageOf([{ id: 1 }, { id: 2, opener: 1 }, { id: 3, opener: 1 }]);
+  assertEqual(plan(3, tabs, state).type, "none");
+});
+
+test("tabs opened from a pinned tab are separate tasks", () => {
+  const tabs = [webTab(1, { pinned: true }), webTab(2), webTab(3)];
+  const state = lineageOf([{ id: 1 }, { id: 2, opener: 1 }, { id: 3, opener: 1 }]);
+  assertEqual(plan(3, tabs, state).type, "none");
+});
+
+test("a tab that started as a New Tab page is a new task even if Chrome gave it an opener", () => {
+  const tabs = [webTab(1), webTab(2), webTab(3)];
+  let state = lineageOf([{ id: 1 }, { id: 3, opener: 1 }]);
+  state = recordTabCreated(state, { id: 2, openerTabId: 1, pendingUrl: "chrome://newtab/" }, TASK_NOW);
+  assertEqual(plan(3, tabs, state).type, "none", "only one real child of tab 1");
+  assertEqual(plan(2, tabs, state).type, "none", "the typed tab is its own root");
+});
+
+test("an opener in another window does not pull a tab into its task", () => {
+  const tabs = [webTab(2, { windowId: 2 }), webTab(3, { windowId: 2 })];
+  const state = lineageOf([{ id: 1 }, { id: 2, opener: 1 }, { id: 3, opener: 1 }]);
+  assertEqual(plan(3, tabs, state).type, "none");
+});
+
+test("pinned tabs, New Tab pages and chrome:// pages are never task candidates", () => {
+  assert(!isTaskCandidate(webTab(1, { pinned: true })));
+  assert(!isTaskCandidate({ id: 1, pinned: false, url: "chrome://newtab/" }));
+  assert(!isTaskCandidate({ id: 1, pinned: false, url: "chrome://settings/" }));
+  assert(isTaskCandidate({ id: 1, pinned: false, url: "", pendingUrl: "https://example.com/" }),
+    "a tab still loading counts by its pending URL");
+});
+
+test("a tab the user pulled out of a Tabby group is never put back in a new group", () => {
+  const tabs = [webTab(1), webTab(2), webTab(3), webTab(4)];
+  let state = lineageOf([{ id: 1 }, { id: 2, opener: 1 }, { id: 3, opener: 1 }, { id: 4, opener: 1 }]);
+  state.pulledOut[2] = true;
+  const action = plan(4, tabs, state);
+  assertEqual(JSON.stringify(action.tabIds), "[1,3,4]");
+  assertEqual(plan(2, tabs, state).type, "none");
+});
+
+test("tabs opened from a pulled-out tab start their own task instead of rejoining the old group", () => {
+  let state = lineageOf([{ id: 1 }, { id: 2, opener: 1 }, { id: 3, opener: 2 }, { id: 4, opener: 2 }]);
+  state = recordTaskGroup(state, 50, "Task", [1], TASK_NOW);
+  state.pulledOut[2] = true;
+  const tabs = [webTab(1, { groupId: 50 }), webTab(2, { title: "Side quest" }), webTab(3), webTab(4)];
+  const action = plan(4, tabs, state);
+  assertEqual(action.type, "create");
+  assertEqual(action.title, "Side quest");
+  assertEqual(JSON.stringify(action.tabIds), "[2,3,4]");
+});
+
+test("an opener loop in the lineage does not hang the planner", () => {
+  const tabs = [webTab(1), webTab(2)];
+  const state = lineageOf([{ id: 1, opener: 2 }, { id: 2, opener: 1 }]);
+  assertEqual(plan(2, tabs, state).type, "none");
+});
+
+test("evaluated tabs are marked, and forgotten tabs leave no trace", () => {
+  let state = lineageOf([{ id: 1 }]);
+  state = markEvaluated(state, 1);
+  assert(state.lineage[1].evaluated);
+  state.memberOf[1] = 50;
+  state.pulledOut[1] = true;
+  state = forgetTab(state, 1);
+  assertEqual(JSON.stringify(state), JSON.stringify(emptyTaskState()));
+});
+
+test("group titles longer than 24 characters are cut at a word with an ellipsis", () => {
+  const title = taskGroupTitle("Postgres connection pool exhaustion runbook", "https://wiki.example.com/x");
+  assert(title.length <= 24, `got ${title.length} chars`);
+  assertEqual(title, "Postgres connection…");
+});
+
+test("a root still titled with its URL names the group after its site", () => {
+  assertEqual(taskGroupTitle("https://www.example.co.uk/a", "https://www.example.co.uk/a"), "example.co.uk");
+  assertEqual(taskGroupTitle("", "https://news.ycombinator.com/item"), "ycombinator.com");
+});
+
+test("planner input state is never mutated", () => {
+  const state = lineageOf([{ id: 1 }, { id: 2, opener: 1 }]);
+  const before = JSON.stringify(state);
+  recordTaskGroup(state, 50, "Task", [1, 2], TASK_NOW);
+  recordMembershipChange(state, { id: 2, groupId: -1 }, true);
+  forgetTab(state, 1);
+  assertEqual(JSON.stringify(state), before);
+});
+
+// ─── User edits on Tabby groups (E01-R4) ──────────────────────────────────────
+
+console.log("\ntask grouping: user edits");
+
+function appliedGroup() {
+  let state = recordTaskGroup(emptyTaskState(), 50, "Task", [1, 2, 3], TASK_NOW);
+  return recordGroupApplied(state, 50, { title: "Task", color: "blue" });
+}
+
+test("group events Chrome fires while Tabby is still setting the title are not user edits", () => {
+  const state = recordTaskGroup(emptyTaskState(), 50, "Task", [1, 2], TASK_NOW);
+  const { corrections } = recordGroupChange(state, { id: 50, title: "", color: "grey" });
+  assertEqual(corrections.length, 0);
+});
+
+test("a rename by the user is counted once and Tabby keeps the new title", () => {
+  const first = recordGroupChange(appliedGroup(), { id: 50, title: "Incident", color: "blue" });
+  assertEqual(JSON.stringify(first.corrections), '["renamed"]');
+  assertEqual(first.state.groups[50].title, "Incident");
+  const again = recordGroupChange(first.state, { id: 50, title: "Incident", color: "blue" });
+  assertEqual(again.corrections.length, 0);
+});
+
+test("a color change by the user is counted as a recolor", () => {
+  const { corrections } = recordGroupChange(appliedGroup(), { id: 50, title: "Task", color: "red" });
+  assertEqual(JSON.stringify(corrections), '["recolored"]');
+});
+
+test("changes to a group Tabby did not create are ignored", () => {
+  const { corrections } = recordGroupChange(appliedGroup(), { id: 99, title: "Mine", color: "red" });
+  assertEqual(corrections.length, 0);
+});
+
+test("a tab taken out of a Tabby group that still exists is a pull-out and is remembered", () => {
+  const { state, correction } = recordMembershipChange(appliedGroup(), { id: 2, groupId: -1 }, true);
+  assertEqual(correction, "pulledOut");
+  assert(state.pulledOut[2]);
+  assertEqual(state.memberOf[2], undefined);
+});
+
+test("tabs leaving a group that no longer exists are part of an ungroup, not pull-outs", () => {
+  const { state, correction } = recordMembershipChange(appliedGroup(), { id: 2, groupId: -1 }, false);
+  assertNull(correction);
+  assert(!state.pulledOut[2]);
+  assertEqual(state.groups[50].ungroupedTabs, 1);
+});
+
+test("a pulled-out tab the user drags back into the group is a member again", () => {
+  let { state } = recordMembershipChange(appliedGroup(), { id: 2, groupId: -1 }, true);
+  ({ state } = recordMembershipChange(state, { id: 2, groupId: 50 }, false));
+  assertEqual(state.memberOf[2], 50);
+  assert(!state.pulledOut[2]);
+});
+
+test("a tab joining a Tabby group, for example through Chrome, becomes a member", () => {
+  const { state, correction } = recordMembershipChange(appliedGroup(), { id: 4, groupId: 50 }, false);
+  assertNull(correction);
+  assertEqual(state.memberOf[4], 50);
+});
+
+// ─── Keep rate (OKR-3) ────────────────────────────────────────────────────────
+
+console.log("\ntask grouping: keep rate");
+
+test("a Tabby group ungrouped before ten minutes counts as dissolved", () => {
+  let { state } = recordMembershipChange(appliedGroup(), { id: 1, groupId: -1 }, false);
+  const result = recordGroupRemoved(state, 50, 0, TASK_NOW + TASK_MIN);
+  assertEqual(result.outcome, "dissolved");
+  assertEqual(result.state.groups[50], undefined);
+  assertEqual(Object.keys(result.state.memberOf).length, 0);
+});
+
+test("a Tabby group removed while its tabs are still open counts as dissolved", () => {
+  assertEqual(recordGroupRemoved(appliedGroup(), 50, 2, TASK_NOW + TASK_MIN).outcome, "dissolved");
+});
+
+test("a Tabby group whose tabs were all closed early is left out of the keep rate", () => {
+  assertEqual(recordGroupRemoved(appliedGroup(), 50, 0, TASK_NOW + TASK_MIN).outcome, "closed");
+});
+
+test("a Tabby group that lasted ten minutes counts as kept even if removed before settling", () => {
+  assertEqual(recordGroupRemoved(appliedGroup(), 50, 3, TASK_NOW + TASK_GROUP_RULES.keepAfterMs).outcome, "kept");
+});
+
+test("live Tabby groups are settled as kept once, after ten minutes", () => {
+  const early = settleKeptGroups(appliedGroup(), [50], TASK_NOW + TASK_MIN);
+  assertEqual(early.kept, 0);
+  const due = settleKeptGroups(appliedGroup(), [50], TASK_NOW + TASK_GROUP_RULES.keepAfterMs);
+  assertEqual(due.kept, 1);
+  assertEqual(settleKeptGroups(due.state, [50], TASK_NOW + 2 * TASK_GROUP_RULES.keepAfterMs).kept, 0);
+  assertNull(recordGroupRemoved(due.state, 50, 3, TASK_NOW + 3 * TASK_GROUP_RULES.keepAfterMs).outcome,
+    "a settled group is not counted again when it goes away");
+});
+
+test("groups that no longer exist are not settled as kept", () => {
+  assertEqual(settleKeptGroups(appliedGroup(), [], TASK_NOW + TASK_GROUP_RULES.keepAfterMs).kept, 0);
+});
+
+test("keep rate is kept over kept plus dissolved, leaving closed groups out", () => {
+  let stats = emptyTaskGroupStats(TASK_NOW);
+  stats = addToStats(stats, { created: 5, kept: 3, dissolved: 1, closed: 1, renamed: 2 });
+  const summary = summarizeTaskGroupStats(stats);
+  assertEqual(summary.keepRate, 0.75);
+  assertEqual(summary.judged, 4);
+  assertEqual(summary.corrections, 3);
+});
+
+test("keep rate and average share are null before anything was measured", () => {
+  const summary = summarizeTaskGroupStats(emptyTaskGroupStats(TASK_NOW));
+  assertNull(summary.keepRate);
+  assertNull(summary.averageShare);
+});
+
+test("grouped share counts only tabs that can be grouped", () => {
+  const tabs = [webTab(1, { pinned: true }), webTab(2, { groupId: 5 }), webTab(3), webTab(4, { groupId: 6 })];
+  assertEqual(groupedShare(tabs), 2 / 3);
+  assertNull(groupedShare([webTab(1, { pinned: true })]));
+});
+
+test("auto-grouping data is deleted with the rest when consent is withdrawn", () => {
+  assert(COLLECTED_LOCAL_KEYS.includes(STORAGE_KEYS.taskGroupStats));
+  assert(COLLECTED_LOCAL_KEYS.includes(STORAGE_KEYS.autoGroupEnabled));
+  assert(COLLECTED_SESSION_KEYS.includes(STORAGE_KEYS.taskState));
 });
 
 // ─── Summary ─────────────────────────────────────────────────────────────────

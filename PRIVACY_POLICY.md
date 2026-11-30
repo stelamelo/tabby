@@ -1,6 +1,6 @@
 # Privacy Policy — Tabby
 
-**Last updated:** November 2026
+**Last updated:** December 2026
 
 ---
 
@@ -27,10 +27,13 @@ The first time you open Tabby, it shows what it stores and asks for your permiss
 Tabby stores the following data exclusively in your browser's local storage (`chrome.storage.local`):
 
 - **Tab snapshots**: URLs, titles, windows and tab groups (name and color) of your open tabs, saved as you browse so you can restore an earlier session. Tabby keeps the 20 most recent snapshots, the last one of each of your 5 most recent browser sessions and the last one of each of the past 7 days, and deletes the rest automatically.
-- **Settings**: your hibernation threshold preference (default: 30 minutes).
+- **Settings**: your hibernation threshold preference (default: 30 minutes) and whether auto-grouping by task is on (default: off).
+- **Auto-grouping counts**: if you turn on auto-grouping by task, Tabby counts how many groups it created, how many you kept, renamed, recolored, pulled tabs out of or ungrouped, and what share of your tabs sit in groups. Only the numbers are kept, never which tabs, pages or sites they refer to. They are shown in Tabby's settings.
 - **Onboarding status and consent choice**: whether you have completed the first-run screens, and whether you allowed storage. These are kept even if you say no, so Tabby does not ask again every time.
 
 Tabby also keeps the time each tab was last accessed, used to decide which tabs are eligible for auto-hibernation, a list of the tab groups it created (group ID and domain name), so it never changes groups you made yourself, which sleeping tabs it put to sleep, so it can tell them apart from tabs Chrome put to sleep, a random ID for the current browser session, so it can tell your previous session from this one, and which snapshot you last restored, so it can warn you before opening the same tabs twice. This data is held in memory only (`chrome.storage.session`), is never written to disk, and is cleared every time you close the browser.
+
+While auto-grouping by task is on, Tabby also notes, for each tab, which tab opened it and when, and which of its groups each tab belongs to. That is how it knows which tabs belong to the same task and which tabs you took out of a group, so it never puts them back. These records hold tab and group IDs and times only, no URLs or titles, and are held in memory the same way.
 
 This data never leaves your device and is deleted automatically when you uninstall the extension.
 

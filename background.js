@@ -10,7 +10,22 @@ import {
   COLLECTED_SESSION_KEYS,
   STARTUP_WARMUP_MS,
   STORAGE_KEYS,
+  addToStats,
   buildSessionPayload,
+  emptyTaskGroupStats,
+  emptyTaskState,
+  forgetTab,
+  groupedShare,
+  isWebUrl,
+  markEvaluated,
+  planTaskGrouping,
+  recordGroupApplied,
+  recordGroupChange,
+  recordGroupRemoved,
+  recordMembershipChange,
+  recordTabCreated,
+  recordTaskGroup,
+  settleKeptGroups,
   fitSnapshotsToBudget,
   getHibernatableTabs,
   hasConsent,
@@ -187,6 +202,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
     runHibernationCheck();
     saveSession();
+    runTaskGroupingCheck();
   }
 });
 
@@ -371,4 +387,186 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 // only the windows still open at that moment and drop the ones already closed.
 chrome.tabs.onRemoved.addListener((tabId, { isWindowClosing }) => {
   if (!isWindowClosing) scheduleSessionSave();
+});
+
+// ─── Task grouping (E01 prototype) ────────────────────────────────────────────
+// Off by default, behind "Auto-group by task (experimental)" in the settings.
+//
+// Every handler goes through one queue. A job reads the state, may call
+// Chrome, and writes the state back before the next job starts, so two tabs
+// opened in the same instant cannot both decide to create a group. The queue
+// is also the only writer of the stats.
+//
+// Tabs and groups are re-read from Chrome inside the job instead of taken from
+// the event. Events wait in the queue behind Tabby's own changes, so by the
+// time they run their payload can be older than what Tabby just did: the
+// "group created, no title yet" event would otherwise read as the user
+// clearing the title Tabby has just set.
+
+let autoGroupEnabled = false;
+const autoGroupLoaded = chrome.storage.local.get(STORAGE_KEYS.autoGroupEnabled)
+  .then(store => { autoGroupEnabled = store[STORAGE_KEYS.autoGroupEnabled] === true; });
+
+async function isAutoGroupActive() {
+  await autoGroupLoaded;
+  return autoGroupEnabled && (await isCollectionAllowed());
+}
+
+let taskQueue = Promise.resolve();
+
+// job(state, stats) resolves to { state?, stats? } with whatever changed.
+function runTaskJob(job) {
+  const run = taskQueue.then(async () => {
+    if (!(await isAutoGroupActive())) return;
+    const [sessionStore, localStore] = await Promise.all([
+      chrome.storage.session.get(STORAGE_KEYS.taskState),
+      chrome.storage.local.get(STORAGE_KEYS.taskGroupStats),
+    ]);
+    const state = sessionStore[STORAGE_KEYS.taskState] ?? emptyTaskState();
+    const storedStats = localStore[STORAGE_KEYS.taskGroupStats];
+    const stats = storedStats ?? emptyTaskGroupStats(Date.now());
+
+    const result = (await job(state, stats)) ?? {};
+
+    // The toggle or consent may have changed while the job waited on Chrome.
+    if (!(await isAutoGroupActive())) return;
+    const writes = [];
+    if (result.state && result.state !== state) {
+      writes.push(chrome.storage.session.set({ [STORAGE_KEYS.taskState]: result.state }));
+    }
+    if (result.stats && (result.stats !== stats || !storedStats)) {
+      writes.push(chrome.storage.local.set({ [STORAGE_KEYS.taskGroupStats]: result.stats }));
+    }
+    await Promise.all(writes);
+  });
+  taskQueue = run.catch(err => console.error("task grouping error:", err));
+  return run;
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !(STORAGE_KEYS.autoGroupEnabled in changes)) return;
+  autoGroupEnabled = changes[STORAGE_KEYS.autoGroupEnabled].newValue === true;
+
+  if (autoGroupEnabled) {
+    // Starts the stats clock the first time the prototype is switched on.
+    runTaskJob((state, stats) => ({ stats }));
+  } else {
+    // Lineage gathered before switching off would be stale if it came back on.
+    // Groups Tabby already made stay as they are: they are the user's now.
+    taskQueue = taskQueue.then(() => chrome.storage.session.remove(STORAGE_KEYS.taskState));
+  }
+});
+
+function countCorrections(stats, corrections) {
+  if (corrections.length === 0) return stats;
+  return addToStats(stats, Object.fromEntries(corrections.map(c => [c, 1])));
+}
+
+// Runs once per tab, when it first has a web URL.
+async function evaluateTab(tabId, state, stats) {
+  const entry = state.lineage[tabId];
+  if (!entry || entry.evaluated) return { state, stats };
+
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return { state: forgetTab(state, tabId), stats };
+
+  let next = markEvaluated(state, tabId);
+  // Chrome puts a tab opened from a grouped tab straight into that group, with
+  // no groupId change event to tell Tabby. Count it as a member here.
+  next = recordMembershipChange(next, tab, false).state;
+
+  const windowTabs = await chrome.tabs.query({ windowId: tab.windowId });
+  const action = planTaskGrouping({ tabId, windowTabs, state: next, now: Date.now() });
+
+  try {
+    if (action.type === "join") {
+      await chrome.tabs.group({ groupId: action.groupId, tabIds: action.tabIds });
+      for (const id of action.tabIds) {
+        next = recordMembershipChange(next, { id, groupId: action.groupId }, false).state;
+      }
+      return { state: next, stats: addToStats(stats, { joined: 1 }) };
+    }
+    if (action.type === "create") {
+      const groupId = await chrome.tabs.group({ tabIds: action.tabIds, createProperties: { windowId: tab.windowId } });
+      next = recordTaskGroup(next, groupId, action.title, action.tabIds, Date.now());
+      const group = await chrome.tabGroups.update(groupId, { title: action.title });
+      next = recordGroupApplied(next, groupId, group);
+      return { state: next, stats: addToStats(stats, { created: 1 }) };
+    }
+  } catch (err) {
+    // A tab closed or dragged to another window mid-way. Keep what was
+    // recorded; the next tab event plans again from live state.
+    console.warn("task grouping skipped:", err);
+  }
+  return { state: next, stats };
+}
+
+async function trackMembership(tabId, state, stats) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return {};
+  const before = state.memberOf[tabId];
+  if (before === undefined && !state.groups[tab.groupId]) return {};
+
+  const previousGroupStillExists = before !== undefined && before !== tab.groupId &&
+    await chrome.tabGroups.get(before).then(() => true, () => false);
+  const { state: next, correction } = recordMembershipChange(state, tab, previousGroupStillExists);
+  return { state: next, stats: correction ? addToStats(stats, { [correction]: 1 }) : stats };
+}
+
+async function trackGroupChange(groupId, state, stats) {
+  if (!state.groups[groupId]) return {};
+  const group = await chrome.tabGroups.get(groupId).catch(() => null);
+  if (!group) return {};
+  const { state: next, corrections } = recordGroupChange(state, group);
+  return { state: next, stats: countCorrections(stats, corrections) };
+}
+
+async function trackGroupRemoved(groupId, state, stats) {
+  if (!state.groups[groupId]) return {};
+  const memberIds = Object.entries(state.memberOf)
+    .filter(([, gid]) => gid === groupId)
+    .map(([tabId]) => Number(tabId));
+  const open = await Promise.all(memberIds.map(id => chrome.tabs.get(id).then(() => true, () => false)));
+  const { state: next, outcome } = recordGroupRemoved(state, groupId, open.filter(Boolean).length, Date.now());
+  return { state: next, stats: outcome ? addToStats(stats, { [outcome]: 1 }) : stats };
+}
+
+// From the alarm: settles groups that lasted long enough and samples how much
+// of the browser sits in groups (OKR-4).
+function runTaskGroupingCheck() {
+  return runTaskJob(async (state, stats) => {
+    const [groups, tabs] = await Promise.all([
+      chrome.tabGroups.query({}),
+      chrome.tabs.query({ windowType: "normal" }),
+    ]);
+    const { state: next, kept } = settleKeptGroups(state, groups.map(g => g.id), Date.now());
+    const share = groupedShare(tabs);
+    const sample = share === null ? {} : { shareSamples: 1, shareSum: share };
+    return { state: next, stats: addToStats(stats, { kept, ...sample }) };
+  });
+}
+
+chrome.tabs.onCreated.addListener(tab => {
+  runTaskJob(async (state, stats) => {
+    const next = recordTabCreated(state, tab, Date.now());
+    if (!isWebUrl(tab.pendingUrl || tab.url)) return { state: next };
+    return evaluateTab(tab.id, next, stats);
+  });
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (isWebUrl(changeInfo.url)) runTaskJob((state, stats) => evaluateTab(tabId, state, stats));
+  if ("groupId" in changeInfo) runTaskJob((state, stats) => trackMembership(tabId, state, stats));
+});
+
+chrome.tabs.onRemoved.addListener(tabId => {
+  runTaskJob(state => ({ state: forgetTab(state, tabId) }));
+});
+
+chrome.tabGroups.onUpdated.addListener(group => {
+  runTaskJob((state, stats) => trackGroupChange(group.id, state, stats));
+});
+
+chrome.tabGroups.onRemoved.addListener(group => {
+  runTaskJob((state, stats) => trackGroupRemoved(group.id, state, stats));
 });

@@ -23,8 +23,17 @@ const check = (name, ok, detail = "") =>
 
 // ─── Harness ──────────────────────────────────────────────────────────────────
 
+// /task/<name> is a page titled like a ticket, with links that open in new
+// tabs, the way a ticket or a search results page spawns a task.
 const server = http.createServer((req, res) => {
   res.setHeader("content-type", "text/html");
+  const task = req.url.match(/^\/task\/(\w+)$/);
+  if (task) {
+    const links = [1, 2, 3, 4, 5]
+      .map(i => `<a id="l${i}" href="/${task[1]}/c${i}" target="_blank">child ${i}</a>`).join("<br>");
+    res.end(`<title>INC-${task[1]} checkout is down for EU users</title><body>${links}</body>`);
+    return;
+  }
   res.end(`<title>Page ${req.url}</title><body>${req.url}</body>`);
 }).listen(0);
 const BASE = `http://localhost:${server.address().port}`;
@@ -36,6 +45,7 @@ async function launch(userDataDir) {
   const browser = await puppeteer.launch({
     headless: true,
     pipe: true,
+    protocolTimeout: 30000, // a stuck call fails the scenario instead of hanging the run
     ignoreDefaultArgs: ["--disable-extensions"],
     args: [`--load-extension=${EXTENSION}`, `--disable-extensions-except=${EXTENSION}`],
     ...(userDataDir && { userDataDir }),
@@ -161,7 +171,140 @@ async function firstRunScenario() {
   }
 }
 
-// ─── Scenario 2: quit Chrome, start it again, restore the previous session ───
+// ─── Scenario 2: auto-grouping by task (E01 prototype) ───────────────────────
+
+async function taskGroupingScenario() {
+  const { browser, evalWorker, openPopup, local } = await launch();
+  try {
+    await evalWorker(() => chrome.storage.local.set({
+      consent: { status: "granted", version: 1, decidedAt: Date.now() }, onboardingComplete: true,
+    }));
+
+    // A real click, so Chrome records the opener. Each click opens a tab in
+    // the foreground, and a background page never renders the frame
+    // puppeteer waits for, so the page comes back to the front first.
+    const clickLink = async (page, i) => {
+      await page.bringToFront();
+      await page.click(`#l${i}`);
+      await sleep(400);
+    };
+
+    // Opens /task/<name> with no opener, like a typed URL or a bookmark, then
+    // clicks the given links like a user would. Not browser.newPage(): Chrome
+    // gives tabs created over CDP the active tab as their opener, which would
+    // make every task a child of the previous one.
+    const openTask = async (name, links) => {
+      const url = `${BASE}/task/${name}`;
+      await evalWorker(u => chrome.tabs.create({ url: u }), url);
+      const target = await browser.waitForTarget(t => t.url() === url);
+      const page = await target.page();
+      await page.waitForSelector("#l1");
+      for (const i of links) await clickLink(page, i);
+      return page;
+    };
+    const tabIdsByPath = () => evalWorker(async () => Object.fromEntries(
+      (await chrome.tabs.query({})).filter(t => t.url.startsWith("http")).map(t => [new URL(t.url).pathname, t.id])));
+    const groupsNow = () => evalWorker(async () => {
+      const gs = await chrome.tabGroups.query({});
+      return Promise.all(gs.map(async g => ({
+        id: g.id, title: g.title, color: g.color,
+        paths: (await chrome.tabs.query({ groupId: g.id })).map(t => new URL(t.url).pathname).sort(),
+      })));
+    });
+    const stats = async () => (await local("prototype.taskGroupStats"))["prototype.taskGroupStats"];
+
+    // Off by default: links opened from a tab change nothing.
+    await openTask("off", [1, 2]);
+    await sleep(1000);
+    check("with auto-grouping off, nothing is grouped", (await groupsNow()).length === 0);
+
+    // Switched on from the settings panel.
+    const popup = await openPopup();
+    await popup.click("#btn-settings");
+    await popup.waitForSelector("#settings:not(.hidden)");
+    check("auto-grouping is off by default", !(await popup.$eval("#setting-auto-group", el => el.checked)));
+    await popup.click("#setting-auto-group");
+    await popup.waitForSelector("#auto-group-stats:not([hidden])", { timeout: 3000 });
+    check("switching it on starts counting", (await stats())?.created === 0);
+
+    // A ticket opens two tabs: they become a group named after the ticket.
+    const ticket = await openTask("a", [1, 2]);
+    const startedAt = Date.now();
+    let groups = [];
+    while (Date.now() - startedAt < 3000 && groups.length === 0) {
+      groups = await groupsNow();
+      await sleep(100);
+    }
+    const task = groups[0];
+    check("a tab that opens two tabs becomes a group with them",
+      groups.length === 1 && task.paths.join() === "/a/c1,/a/c2,/task/a", JSON.stringify(groups));
+    check("the group is named after the ticket, within 24 characters",
+      task?.title === "INC-a checkout is down…", task?.title);
+
+    // QB-5: a further link from the task joins the group within a second.
+    await ticket.bringToFront();
+    await ticket.click("#l3");
+    const joinStart = Date.now();
+    let joined = false;
+    while (Date.now() - joinStart < 1000 && !joined) {
+      joined = (await groupsNow()).find(g => g.id === task.id)?.paths.includes("/a/c3");
+      if (!joined) await sleep(50);
+    }
+    check("a new tab opened from the task joins its group within 1 s", joined, `${Date.now() - joinStart} ms`);
+
+    // The user renames the group and pulls one tab out. Tabby keeps both.
+    await evalWorker(id => chrome.tabGroups.update(id, { title: "Checkout outage" }), task.id);
+    const ids = await tabIdsByPath();
+    await evalWorker(id => chrome.tabs.ungroup(id), ids["/a/c1"]);
+    await sleep(500);
+    await clickLink(ticket, 4);
+    await sleep(1500);
+    const afterEdits = (await groupsNow()).find(g => g.id === task.id);
+    check("a renamed group keeps the user's name", afterEdits?.title === "Checkout outage", afterEdits?.title);
+    check("a tab pulled out of the group stays out",
+      afterEdits && !afterEdits.paths.includes("/a/c1") && afterEdits.paths.includes("/a/c4"),
+      JSON.stringify(afterEdits?.paths));
+
+    // A second task that the user ungroups right away counts against the keep rate.
+    await openTask("b", [1, 2]);
+    await sleep(1000);
+    const taskB = (await groupsNow()).find(g => g.paths.includes("/task/b"));
+    check("a second task gets its own group", taskB?.paths.length === 3, JSON.stringify(taskB));
+    const idsB = await tabIdsByPath();
+    await evalWorker(tabIds => chrome.tabs.ungroup(tabIds), ["/task/b", "/b/c1", "/b/c2"].map(p => idsB[p]));
+    await sleep(1000);
+
+    const counted = await stats();
+    check("stats count created groups and every kind of user fix",
+      counted?.created === 2 && counted?.renamed === 1 && counted?.pulledOut === 1 &&
+      counted?.dissolved === 1 && counted?.recolored === 0,
+      JSON.stringify(counted));
+
+    // The settings panel shows the same numbers.
+    await popup.bringToFront();
+    await popup.reload();
+    await popup.click("#btn-settings");
+    await popup.waitForSelector("#auto-group-stats:not([hidden])");
+    const shown = await popup.$eval("#auto-group-stats", el => el.innerText);
+    check("settings show the prototype numbers",
+      /Groups created\s+2/.test(shown) && /0 of 1 \(0%\)/.test(shown) && /1 renamed/.test(shown), shown.replace(/\n/g, " | "));
+
+    // Switched off again: new tasks are left alone, existing groups stay.
+    await popup.bringToFront();
+    await popup.click("#setting-auto-group");
+    await sleep(300);
+    await openTask("c", [1, 2]);
+    await sleep(1000);
+    const finalGroups = await groupsNow();
+    check("switching it off stops grouping and leaves existing groups alone",
+      !finalGroups.some(g => g.paths.includes("/task/c")) && finalGroups.some(g => g.id === task.id),
+      JSON.stringify(finalGroups.map(g => g.title)));
+  } finally {
+    await browser.close();
+  }
+}
+
+// ─── Scenario 3: quit Chrome, start it again, restore the previous session ───
 
 async function restartScenario() {
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "tabby-e2e-"));
@@ -259,7 +402,11 @@ async function restartScenario() {
 
 // ─── Run ──────────────────────────────────────────────────────────────────────
 
-for (const scenario of [firstRunScenario, restartScenario]) {
+// SCENARIO=taskGroupingScenario runs one scenario while working on it.
+const scenarios = [firstRunScenario, taskGroupingScenario, restartScenario]
+  .filter(s => !process.env.SCENARIO || s.name === process.env.SCENARIO);
+
+for (const scenario of scenarios) {
   try {
     await scenario();
   } catch (e) {
