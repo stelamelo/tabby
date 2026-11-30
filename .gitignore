@@ -1,0 +1,7 @@
+dist/
+node_modules/
+
+# Local, per-machine files
+.DS_Store
+.claude/settings.local.json
+_bmad/custom/*.user.toml
