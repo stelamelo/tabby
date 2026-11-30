@@ -260,7 +260,7 @@ The template keeps detailed requirements in each epic's own PRD. The brief for t
 - E01-R3: Pinned tabs, New Tab pages, and tabs on a never-group list are never grouped.
 - E01-R4: If the user renames, recolors or drags a tab out of a Tabby group, Tabby does not undo it; a tab dragged out is not re-added.
 - E01-R5: Auto-grouping can be switched off globally and per window.
-- E01-R6: With opt-in and `LanguageModel.availability()` ready, Tabby proposes a short name from the titles of the group's tabs (titles only, never page content); otherwise it uses the root title.
+- E01-R6: With opt-in and `LanguageModel.availability()` ready, Tabby proposes a short name from the titles of the group's tabs (titles only, never page content); otherwise it uses the root title. Spike 2026-12-01: `LanguageModel` is exposed to both the service worker and extension pages in Chrome 158 with no flag or extra permission. In Chrome for Testing `availability()` returns "unavailable", most likely because automation turns off component updates, which is how Gemini Nano is downloaded; the owner's hardware (Apple M4 Pro, 24 GB) meets the requirements. To confirm on a real profile: chrome://on-device-internals.
 - E01-R7: "Group by site" remains available as a manual command that creates only Tabby-managed groups.
 
 **E02 Session time machine**
@@ -295,7 +295,7 @@ The template keeps detailed requirements in each epic's own PRD. The brief for t
 | OQ-12 | Exact lineage thresholds (descendant count, time window) | E01 dogfood | Owner | Before E01 build |
 | OQ-13 | Snapshot diffing format (full copies vs deltas) to fit QB-3. Resolved 2026-11-30: full copies, see E02 status | E02 design | Owner | Before E02 build |
 | OQ-14 | Duplicate URL normalisation rules | E03 | Owner | Before E03 build |
-| OQ-15 | Where "last activated" lives for E03-R1 staleness. Since 2026-11-30 `tabAccessTimes` is in `storage.session` (cleared when the browser closes) because tab IDs are reused across browser sessions, so it cannot measure days. Options: Chrome's `tab.lastAccessed`, if it survives a restart (unverified), or a separate persistent record keyed by URL, not tab ID, with its own eviction under QB-3 and a privacy policy entry | E03 design | Owner | Before E03 build |
+| OQ-15 | Where "last activated" lives for E03-R1 staleness. Since 2026-11-30 `tabAccessTimes` is in `storage.session` (cleared when the browser closes) because tab IDs are reused across browser sessions, so it cannot measure days. Options: Chrome's `tab.lastAccessed`, or a separate persistent record keyed by URL, not tab ID, with its own eviction under QB-3 and a privacy policy entry. **Spike 2026-12-01 (Chrome 158 for Testing, session restore):** `tab.lastAccessed` survives a restart; background tabs came back with their pre-restart value, the tab restored in front got a fresh one. Settled for E03: use `tab.lastAccessed`, and carry it in snapshots so tabs reopened by Tabby's restore keep their age | E03 design | Claude | Settled |
 
 | Risk | Impact | What is being done |
 |---|---|---|
