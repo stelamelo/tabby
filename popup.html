@@ -1,0 +1,1040 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tabby</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    :root {
+      --bg:          #1a1a1a;
+      --bg-surface:  #242424;
+      --bg-hover:    #2e2e2e;
+      --bg-active:   #2a2a3e;
+      --border:      #333333;
+      --text:        #e8e8e8;
+      --text-muted:  #888888;
+      --text-dim:    #555555;
+      --accent:      #7f77dd;
+      --accent-soft: #3c3489;
+      --success:     #1d9e75;
+      --danger:      #d85a30;
+      --badge-sleep: #333333;
+
+      /* Semantic tokens used by the onboarding overlay (dark defaults) */
+      --color-bg:               #1a1a1a;
+      --color-text-primary:     #e8e8e8;
+      --color-text-secondary:   #888888;
+      --color-border-secondary: #444444;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --color-bg:               #ffffff;
+        --color-text-primary:     #111111;
+        --color-text-secondary:   #6b7280;
+        --color-border-secondary: #d1d5db;
+      }
+    }
+
+    body {
+      width: 360px;
+      min-height: 200px;
+      max-height: 560px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: 13px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+    }
+
+    /* ── Header ── */
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 14px 10px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .logo {
+      width: 18px;
+      height: 18px;
+      background: var(--accent);
+      border-radius: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .logo svg {
+      width: 11px;
+      height: 11px;
+      fill: white;
+    }
+
+    .header h1 {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+      letter-spacing: -0.01em;
+    }
+
+    .header-stats {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .stat {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .stat strong {
+      color: var(--text);
+      font-weight: 500;
+    }
+
+    .stat-divider {
+      width: 1px;
+      height: 10px;
+      background: var(--border);
+    }
+
+    /* ── Search ── */
+    .search-wrap {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .search-wrap input {
+      width: 100%;
+      background: var(--bg-surface);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      color: var(--text);
+      outline: none;
+      transition: border-color 0.15s;
+    }
+
+    .search-wrap input::placeholder {
+      color: var(--text-dim);
+    }
+
+    .search-wrap input:focus {
+      border-color: var(--accent);
+    }
+
+    /* ── Tab list ── */
+    .tab-list {
+      overflow-y: auto;
+      flex: 1;
+    }
+
+    .tab-list::-webkit-scrollbar {
+      width: 4px;
+    }
+
+    .tab-list::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    .tab-list::-webkit-scrollbar-thumb {
+      background: var(--border);
+      border-radius: 2px;
+    }
+
+    /* ── Window group ── */
+    .window-group {
+      border-bottom: 1px solid var(--border);
+    }
+
+    .window-label {
+      padding: 6px 14px 4px;
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--text-dim);
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+    }
+
+    /* ── Tab row ── */
+    .tab-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 14px;
+      cursor: pointer;
+      transition: background 0.1s;
+      position: relative;
+    }
+
+    .tab-row:hover {
+      background: var(--bg-hover);
+    }
+
+    .tab-row.is-active {
+      background: var(--bg-active);
+    }
+
+    .tab-row.is-active::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: var(--accent);
+      border-radius: 0 2px 2px 0;
+    }
+
+    .tab-row.is-discarded {
+      opacity: 0.5;
+    }
+
+    .favicon {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      border-radius: 2px;
+      object-fit: contain;
+    }
+
+    .favicon-placeholder {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      background: var(--bg-hover);
+      border-radius: 3px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .favicon-placeholder svg {
+      width: 9px;
+      height: 9px;
+      fill: var(--text-dim);
+    }
+
+    .tab-info {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .tab-title {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--text);
+      font-size: 12.5px;
+      line-height: 1.3;
+    }
+
+    .tab-url {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: var(--text-muted);
+      font-size: 11px;
+      margin-top: 1px;
+    }
+
+    .tab-badges {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .badge {
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 3px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+
+    .badge-active {
+      background: var(--accent-soft);
+      color: #afa9ec;
+    }
+
+    .badge-sleep {
+      background: var(--badge-sleep);
+      color: var(--text-muted);
+    }
+
+    .badge-pinned {
+      background: #1a3a2a;
+      color: #5dcaa5;
+    }
+
+    /* ── Hibernate button ── */
+    .btn-hibernate {
+      opacity: 0;
+      background: none;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 3px 6px;
+      font-size: 10px;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.1s;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+
+    .tab-row:hover .btn-hibernate {
+      opacity: 1;
+    }
+
+    .btn-hibernate:hover {
+      background: var(--bg-hover);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .btn-hibernate:disabled {
+      opacity: 0.3;
+      cursor: default;
+      border-color: var(--border);
+      color: var(--text-dim);
+    }
+
+    /* ── Tab group header ── */
+    .tab-group-header {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 14px 3px;
+    }
+
+    .tab-group-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .tab-group-name {
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+    }
+
+    /* Indent tabs that belong to a group, tint with group color */
+    .tab-row.in-group {
+      padding-left: 28px;
+      background: color-mix(in srgb, var(--group-tint) 12%, var(--bg));
+    }
+
+    .tab-row.in-group:hover {
+      background: color-mix(in srgb, var(--group-tint) 22%, var(--bg));
+    }
+
+    .tab-row.in-group.is-active {
+      background: var(--bg-active);
+    }
+
+    /* ── Empty state ── */
+    .empty {
+      padding: 40px 20px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 12px;
+      line-height: 1.6;
+    }
+
+    /* ── Footer ── */
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 14px;
+      border-top: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .footer-memory {
+      font-size: 11px;
+      color: var(--success);
+      font-weight: 500;
+    }
+
+    .footer-memory span {
+      color: var(--text-muted);
+      font-weight: 400;
+    }
+
+    .btn-hibernate-all {
+      background: none;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 10px;
+      font-size: 11px;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .btn-hibernate-all:hover {
+      background: var(--bg-hover);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    /* ── Footer actions group ── */
+    .footer-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    /* ── Onboarding overlay ── */
+    .onboarding {
+      position: absolute;
+      inset: 0;
+      background: var(--color-bg);
+      display: flex;
+      flex-direction: column;
+      z-index: 100;
+    }
+
+    .onboarding.hidden {
+      display: none;
+    }
+
+    .onboarding-header {
+      display: flex;
+      justify-content: flex-end;
+      padding: 12px 16px 0;
+      flex-shrink: 0;
+    }
+
+    .onboarding-skip {
+      background: none;
+      border: none;
+      color: var(--color-text-secondary);
+      font-size: 12px;
+      cursor: pointer;
+      padding: 2px 0;
+    }
+
+    .onboarding-skip:hover {
+      color: var(--color-text-primary);
+    }
+
+    .onboarding-body {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .onboarding-step {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 0 40px;
+      opacity: 0;
+      transition: opacity 0.2s ease;
+      pointer-events: none;
+    }
+
+    .onboarding-step.active {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .onboarding-icon {
+      width: 56px;
+      height: 56px;
+      background: #312E81;
+      border-radius: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 16px;
+      flex-shrink: 0;
+    }
+
+    .onboarding-icon svg {
+      width: 22px;
+      height: 22px;
+    }
+
+    .onboarding-title {
+      font-size: 18px;
+      font-weight: 600;
+      line-height: 1.3;
+      color: var(--color-text-primary);
+      margin-bottom: 8px;
+      text-align: center;
+    }
+
+    .onboarding-desc {
+      font-size: 13px;
+      font-weight: 400;
+      color: var(--color-text-secondary);
+      text-align: center;
+      line-height: 1.6;
+    }
+
+    .onboarding-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 8px 16px;
+      border-top: 1px solid var(--color-border-secondary);
+      flex-shrink: 0;
+    }
+
+    .onboarding-dots {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .onboarding-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--color-border-secondary);
+      transition: background 0.2s;
+    }
+
+    .onboarding-dot.active {
+      background: #312E81;
+    }
+
+    .btn-onboarding-next {
+      background: #312E81;
+      border: none;
+      border-radius: 6px;
+      padding: 5px 14px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: #fff;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+
+    .btn-onboarding-next:hover {
+      opacity: 0.85;
+    }
+
+    /* ── Loading ── */
+    .loading {
+      padding: 40px 20px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+
+    /* ── Session bar ── */
+    .session-bar {
+      border-top: 1px solid var(--border);
+      padding: 8px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .session-bar.hidden {
+      display: none;
+    }
+
+    .session-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .session-label {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--text-dim);
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+    }
+
+    .session-meta {
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.4;
+    }
+
+    .session-meta strong {
+      color: var(--text);
+      font-weight: 500;
+    }
+
+    .btn-restore {
+      background: none;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 4px 10px;
+      font-size: 11px;
+      color: var(--text-muted);
+      cursor: pointer;
+      transition: all 0.15s;
+      flex-shrink: 0;
+    }
+
+    .btn-restore:hover {
+      background: var(--bg-hover);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .btn-restore:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+
+    /* ── Header actions ── */
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .btn-settings {
+      background: none;
+      border: none;
+      padding: 2px;
+      color: var(--text-muted);
+      cursor: pointer;
+      display: flex;
+    }
+
+    .btn-settings:hover {
+      color: var(--accent);
+    }
+
+    .btn-settings svg {
+      width: 14px;
+      height: 14px;
+    }
+
+    /* ── Footer sleep breakdown ── */
+    .footer-breakdown {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    /* ── Settings panel ── */
+    .settings {
+      position: absolute;
+      inset: 0;
+      background: var(--bg);
+      display: flex;
+      flex-direction: column;
+      z-index: 90;
+    }
+
+    .settings.hidden {
+      display: none;
+    }
+
+    .settings-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+
+    .settings-section-title {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--text-dim);
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      margin-bottom: 8px;
+    }
+
+    .settings-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .settings-row label {
+      font-size: 12px;
+      color: var(--text);
+    }
+
+    .settings-row select {
+      background: var(--bg-surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 3px 6px;
+      font-size: 12px;
+    }
+
+    .settings-row select:disabled {
+      opacity: 0.5;
+    }
+
+    .settings-hint,
+    .settings-text {
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.5;
+      margin-top: 6px;
+    }
+
+    .settings-text {
+      margin: 0 0 8px;
+    }
+
+    /* ── Session bar actions ── */
+    .session-actions {
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .session-actions [hidden] {
+      display: none;
+    }
+
+    /* ── History panel ── */
+    .history-list {
+      flex: 1;
+      overflow-y: auto;
+    }
+
+    .history-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .history-info {
+      min-width: 0;
+    }
+
+    .history-time {
+      font-size: 12px;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .history-meta,
+    .history-status {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-top: 2px;
+      line-height: 1.4;
+    }
+
+    .history-status:empty {
+      display: none;
+    }
+
+    .badge-current {
+      background: var(--accent-soft);
+      color: #fff;
+    }
+
+    /* ── Disclosure step ── */
+    .onboarding-step.disclosure {
+      justify-content: flex-start;
+      align-items: stretch;
+      padding: 4px 22px 8px;
+      overflow-y: auto;
+    }
+
+    .onboarding-step.disclosure .onboarding-title {
+      font-size: 16px;
+    }
+
+    .disclosure-list {
+      list-style: none;
+      margin: 4px 0 10px;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .disclosure-list li {
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--color-text-secondary);
+    }
+
+    .disclosure-list strong {
+      color: var(--color-text-primary);
+      font-weight: 600;
+    }
+
+    .disclosure-note {
+      font-size: 11.5px;
+      line-height: 1.5;
+      color: var(--color-text-secondary);
+      margin-bottom: 12px;
+    }
+
+    .consent-actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    .consent-actions.hidden,
+    .onboarding-dots.hidden,
+    #onboarding-next.hidden {
+      display: none;
+    }
+
+    /* The popup sizes to its content; with few tabs it would be too short
+       for the onboarding, so reserve room while it is open. */
+    body.onboarding-open {
+      min-height: 460px;
+    }
+
+    .btn-consent-decline {
+      background: none;
+      border: 1px solid var(--color-border-secondary);
+      border-radius: 6px;
+      padding: 5px 14px;
+      font-size: 11.5px;
+      color: var(--color-text-secondary);
+      cursor: pointer;
+    }
+
+    .btn-consent-decline:hover {
+      color: var(--color-text-primary);
+    }
+  </style>
+</head>
+<body>
+
+  <header class="header">
+    <div class="header-left">
+      <div class="logo">
+        <svg viewBox="0 0 12 12" xmlns="http://www.w3.org/2000/svg">
+          <rect x="1" y="1" width="4" height="4" rx="1"/>
+          <rect x="7" y="1" width="4" height="4" rx="1"/>
+          <rect x="1" y="7" width="4" height="4" rx="1"/>
+          <rect x="7" y="7" width="4" height="4" rx="1"/>
+        </svg>
+      </div>
+      <h1>Tabby</h1>
+    </div>
+    <div class="header-right">
+      <div class="header-stats">
+        <div class="stat"><strong id="stat-open">-</strong> open</div>
+        <div class="stat-divider"></div>
+        <div class="stat"><strong id="stat-sleeping">-</strong> sleeping</div>
+      </div>
+      <button class="btn-settings" id="btn-settings" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
+          <line x1="2" y1="4" x2="14" y2="4"/><circle cx="10" cy="4" r="1.6" fill="var(--bg)"/>
+          <line x1="2" y1="8" x2="14" y2="8"/><circle cx="5" cy="8" r="1.6" fill="var(--bg)"/>
+          <line x1="2" y1="12" x2="14" y2="12"/><circle cx="11" cy="12" r="1.6" fill="var(--bg)"/>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <div class="search-wrap">
+    <input
+      type="text"
+      id="search"
+      placeholder="Search tabs..."
+      autocomplete="off"
+      spellcheck="false"
+    />
+  </div>
+
+  <div class="tab-list" id="tab-list">
+    <div class="loading">Loading tabs...</div>
+  </div>
+
+  <footer class="footer">
+    <div class="footer-breakdown" id="sleep-breakdown"></div>
+    <div class="footer-actions">
+      <button class="btn-hibernate-all" id="btn-group-tabs">
+        Group tabs
+      </button>
+      <button class="btn-hibernate-all" id="btn-hibernate-all">
+        Hibernate inactive
+      </button>
+    </div>
+  </footer>
+
+  <div id="onboarding" class="onboarding hidden">
+    <div class="onboarding-header">
+      <button class="onboarding-skip" id="onboarding-skip">Skip</button>
+    </div>
+    <div class="onboarding-body">
+
+      <!-- Step 1: Group tabs -->
+      <div class="onboarding-step">
+        <div class="onboarding-icon">
+          <svg width="28" height="28" viewBox="0 0 30 30" fill="none">
+            <path d="M1 11 Q0 8 2 6 L3 2 L5 6 Q6 5 7 6 L9 2 L10 6 Q11 8 10 11 Q7.5 13 5.5 13 Q3 13 1 11Z" fill="white" opacity="0.5"/>
+            <circle cx="4" cy="9" r="1" fill="#312E81" opacity="0.7"/>
+            <circle cx="7" cy="9" r="1" fill="#312E81" opacity="0.7"/>
+            <path d="M11 11 Q10 8 12 6 L13 2 L15 6 Q16 5 17 6 L19 2 L20 6 Q21 8 20 11 Q17.5 13 15.5 13 Q13 13 11 11Z" fill="white" opacity="0.5"/>
+            <circle cx="14" cy="9" r="1" fill="#312E81" opacity="0.7"/>
+            <circle cx="17" cy="9" r="1" fill="#312E81" opacity="0.7"/>
+            <path d="M21 11 Q20 8 22 6 L23 2 L25 6 Q26 5 27 6 L29 2 L30 6 Q30 8 30 11 Q27.5 13 25.5 13 Q23 13 21 11Z" fill="white" opacity="0.5"/>
+            <circle cx="24" cy="9" r="1" fill="#312E81" opacity="0.7"/>
+            <circle cx="27" cy="9" r="1" fill="#312E81" opacity="0.7"/>
+            <path d="M5.5 13 Q5 17 15 19" stroke="white" stroke-width="1.2" stroke-linecap="round" opacity="0.45"/>
+            <path d="M15.5 13 L15 19" stroke="white" stroke-width="1.2" stroke-linecap="round" opacity="0.45"/>
+            <path d="M25.5 13 Q26 17 15 19" stroke="white" stroke-width="1.2" stroke-linecap="round" opacity="0.45"/>
+            <path d="M9 29 Q8 24 11 21 L12 17 L15 21 Q15 20 18 21 L18 17 L21 21 Q23 24 21 29 Q18 31 15 31 Q12 31 9 29Z" fill="white"/>
+            <circle cx="13" cy="25" r="1.8" fill="#312E81" opacity="0.8"/>
+            <circle cx="17" cy="25" r="1.8" fill="#312E81" opacity="0.8"/>
+            <circle cx="15" cy="27.5" r="1.2" fill="#A5B4FC" opacity="0.8"/>
+          </svg>
+        </div>
+        <div class="onboarding-title">Group tabs instantly</div>
+        <div class="onboarding-desc">One click puts loose tabs into groups by site. Groups you made stay as they are.</div>
+      </div>
+
+      <!-- Step 2: Hibernate -->
+      <div class="onboarding-step">
+        <div class="onboarding-icon">
+          <svg width="28" height="28" viewBox="0 0 30 30" fill="none">
+            <text x="4" y="9" font-size="7" fill="white" font-weight="900" font-family="sans-serif" opacity="0.45">z</text>
+            <text x="10" y="7" font-size="8.5" fill="white" font-weight="900" font-family="sans-serif" opacity="0.7">z</text>
+            <text x="18" y="9" font-size="7" fill="white" font-weight="900" font-family="sans-serif" opacity="0.45">z</text>
+            <path d="M4 26 Q3 20 5 17 L7 12 L10 17 Q14 15 18 17 L21 12 L23 17 Q25 20 24 26 Q20 30 14 30 Q8 30 4 26Z" fill="white" opacity="0.9"/>
+            <path d="M8 21 Q10.5 24 13 21" fill="none" stroke="#312E81" stroke-width="1.8" stroke-linecap="round"/>
+            <path d="M15 21 Q17.5 24 20 21" fill="none" stroke="#312E81" stroke-width="1.8" stroke-linecap="round"/>
+            <circle cx="14" cy="25" r="1.3" fill="#A5B4FC" opacity="0.8"/>
+          </svg>
+        </div>
+        <div class="onboarding-title">Idle tabs go to sleep</div>
+        <div class="onboarding-desc">Tabs you haven't used for 30 minutes stop using memory. Change the time in settings.</div>
+      </div>
+
+      <!-- Step 3: Shield with checkmark -->
+      <div class="onboarding-step">
+        <div class="onboarding-icon">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+            <path d="M14 3 L24 7 L24 15 Q24 21 14 25 Q4 21 4 15 L4 7 Z" fill="white" opacity="0.15" stroke="white" stroke-width="1.5"/>
+            <polygon points="4,7 2,2 8,6" fill="white" opacity="0.5"/>
+            <polygon points="24,7 26,2 20,6" fill="white" opacity="0.5"/>
+            <path d="M9 14 L12 17 L19 11" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div class="onboarding-title">Never lose a tab</div>
+        <div class="onboarding-desc">Snapshots of your windows and groups are kept on this device. Go back to any of them after Chrome restarts.</div>
+      </div>
+
+      <!-- Step 4: Disclosure and consent -->
+      <div class="onboarding-step disclosure">
+        <div class="onboarding-title">Your data stays on this device</div>
+        <ul class="disclosure-list">
+          <li><strong>Snapshots of your open tabs:</strong> addresses, titles, windows and groups, so you can go back to an earlier session. Older snapshots are deleted automatically after about a week.</li>
+          <li><strong>When you last used each tab:</strong> to know which tabs are idle. Kept in memory and cleared when Chrome closes.</li>
+          <li><strong>Which groups and sleeping tabs are Tabby's:</strong> so it never changes your own groups. Also cleared when Chrome closes.</li>
+          <li><strong>Your settings.</strong></li>
+        </ul>
+        <div class="disclosure-note">Nothing is ever sent anywhere. You can turn this off and delete it in settings at any time. If you say no, search, grouping and manual sleep still work.</div>
+      </div>
+
+    </div>
+    <div class="onboarding-footer">
+      <button class="onboarding-skip" id="onboarding-back" style="visibility:hidden">Back</button>
+      <div class="onboarding-dots" id="onboarding-dots">
+        <span class="onboarding-dot"></span>
+        <span class="onboarding-dot"></span>
+        <span class="onboarding-dot"></span>
+        <span class="onboarding-dot"></span>
+      </div>
+      <button class="btn-onboarding-next" id="onboarding-next">Next</button>
+      <div class="consent-actions hidden" id="consent-actions">
+        <button class="btn-consent-decline" id="consent-decline">No thanks</button>
+        <button class="btn-onboarding-next" id="consent-allow">Allow</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="session-bar hidden" id="session-bar">
+    <div class="session-info">
+      <div class="session-label" id="session-label">Last session</div>
+      <div class="session-meta" id="session-meta"></div>
+    </div>
+    <div class="session-actions">
+      <button class="btn-restore" id="btn-history" hidden>History</button>
+      <button class="btn-restore" id="btn-restore">Restore</button>
+    </div>
+  </div>
+
+  <div id="history" class="settings hidden">
+    <header class="header">
+      <div class="header-left"><h1>History</h1></div>
+      <button class="btn-restore" id="history-close">Done</button>
+    </header>
+    <div class="history-list" id="history-list"></div>
+  </div>
+
+  <div id="settings" class="settings hidden">
+    <header class="header">
+      <div class="header-left"><h1>Settings</h1></div>
+      <button class="btn-restore" id="settings-close">Done</button>
+    </header>
+    <div class="settings-body">
+      <section>
+        <div class="settings-section-title">Auto-sleep</div>
+        <div class="settings-row">
+          <label for="setting-hibernate-after">Put idle tabs to sleep after</label>
+          <select id="setting-hibernate-after"></select>
+        </div>
+        <div class="settings-hint" id="setting-hibernate-hint" hidden>Turn on data storage below to use auto-sleep.</div>
+      </section>
+      <section>
+        <div class="settings-section-title">Your data</div>
+        <p class="settings-text" id="settings-data-status"></p>
+        <button class="btn-restore" id="settings-data-action"></button>
+      </section>
+    </div>
+  </div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

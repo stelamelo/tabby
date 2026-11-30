@@ -1,0 +1,13 @@
+{
+  "name": "tabby",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node tests/unit.test.js",
+    "build": "scripts/build.sh",
+    "test:e2e": "npm run build && node tests/e2e/smoke.test.js"
+  },
+  "devDependencies": {
+    "puppeteer": "^25.19.0"
+  }
+}

@@ -1,6 +1,6 @@
 # Privacy Policy — Tabby
 
-**Last updated:** May 2026
+**Last updated:** November 2026
 
 ---
 
@@ -16,14 +16,21 @@ Tabby does not collect, transmit, or share any personal data. No information eve
 
 ---
 
+## Your consent
+
+The first time you open Tabby, it shows what it stores and asks for your permission. Nothing described below is stored until you allow it. If you say no, Tabby stores only that choice, and search, grouping and manual sleep keep working without auto-sleep or session saving. You can turn storage on or off at any time in Tabby's settings; turning it off deletes everything listed below straight away.
+
+---
+
 ## Data stored locally
 
 Tabby stores the following data exclusively in your browser's local storage (`chrome.storage.local`):
 
-- **Tab session** — URLs, titles, and group names of your open tabs, used to restore your session after a browser restart.
-- **Tab access times** — timestamps of when each tab was last accessed, used to determine which tabs are eligible for auto-hibernation.
-- **Settings** — your hibernation threshold preference (default: 30 minutes).
-- **Onboarding status** — a flag indicating whether you have completed the first-run onboarding screen.
+- **Tab snapshots**: URLs, titles, windows and tab groups (name and color) of your open tabs, saved as you browse so you can restore an earlier session. Tabby keeps the 20 most recent snapshots, the last one of each of your 5 most recent browser sessions and the last one of each of the past 7 days, and deletes the rest automatically.
+- **Settings**: your hibernation threshold preference (default: 30 minutes).
+- **Onboarding status and consent choice**: whether you have completed the first-run screens, and whether you allowed storage. These are kept even if you say no, so Tabby does not ask again every time.
+
+Tabby also keeps the time each tab was last accessed, used to decide which tabs are eligible for auto-hibernation, a list of the tab groups it created (group ID and domain name), so it never changes groups you made yourself, which sleeping tabs it put to sleep, so it can tell them apart from tabs Chrome put to sleep, a random ID for the current browser session, so it can tell your previous session from this one, and which snapshot you last restored, so it can warn you before opening the same tabs twice. This data is held in memory only (`chrome.storage.session`), is never written to disk, and is cleared every time you close the browser.
 
 This data never leaves your device and is deleted automatically when you uninstall the extension.
 
@@ -37,8 +44,9 @@ Tabby requests the following Chrome permissions:
 |---|---|
 | `tabs` | To read, hibernate, and focus browser tabs |
 | `tabGroups` | To create and manage tab groups by domain |
-| `storage` | To save your session and settings locally |
+| `storage` | To save your tab snapshots and settings locally |
 | `alarms` | To run the automatic hibernation check every 5 minutes |
+| `favicon` | To show each tab's icon from Chrome's local favicon cache, so the popup never contacts the sites you have open |
 
 No permission is used beyond its stated purpose.
 

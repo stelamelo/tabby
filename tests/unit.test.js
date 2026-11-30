@@ -1,0 +1,716 @@
+/**
+ * tests/unit.test.js — Zero-dependency unit tests for Tabby core logic.
+ * Run with: npm test
+ */
+
+import {
+  CONSENT_VERSION,
+  DEFAULT_HIBERNATE_AFTER_MS,
+  buildSessionPayload,
+  countTabs,
+  describeSnapshot,
+  findPreviousSessionSnapshot,
+  fitSnapshotsToBudget,
+  hasConsent,
+  needsConsentDecision,
+  resolveHibernateAfterMs,
+  displayName,
+  escapeHtml,
+  findOwnedDomainGroups,
+  formatSessionTime,
+  formatUrl,
+  getHibernatableTabs,
+  getRootDomain,
+  migrateLegacySession,
+  planDomainGrouping,
+  planRestore,
+  pruneSnapshots,
+  recordSnapshot,
+  summarizeSnapshot,
+} from "../lib/core.js";
+
+// ─── Test runner ──────────────────────────────────────────────────────────────
+
+let passed = 0, failed = 0;
+
+function test(name, fn) {
+  try {
+    fn();
+    console.log(`  ✓ ${name}`);
+    passed++;
+  } catch (e) {
+    console.error(`  ✗ ${name}\n    ${e.message}`);
+    failed++;
+  }
+}
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message || "Assertion failed");
+}
+
+function assertEqual(actual, expected, message) {
+  if (actual !== expected) {
+    throw new Error(message || `Expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`);
+  }
+}
+
+function assertNull(actual, message) {
+  if (actual !== null) throw new Error(message || `Expected null, got ${JSON.stringify(actual)}`);
+}
+
+// ─── getRootDomain ────────────────────────────────────────────────────────────
+
+console.log("\ngetRootDomain");
+
+test("bare domain returns itself", () => {
+  assertEqual(getRootDomain("https://google.com"), "google.com");
+});
+
+test("www. is stripped", () => {
+  assertEqual(getRootDomain("https://www.google.com"), "google.com");
+});
+
+test("subdomain is stripped", () => {
+  assertEqual(getRootDomain("https://mail.google.com"), "google.com");
+});
+
+test("deep subdomain is stripped", () => {
+  assertEqual(getRootDomain("https://a.b.c.google.com"), "google.com");
+});
+
+test("country TLD com.au preserved — amazon.com.au", () => {
+  assertEqual(getRootDomain("https://www.amazon.com.au"), "amazon.com.au");
+});
+
+test("country TLD co.uk preserved — bbc.co.uk", () => {
+  assertEqual(getRootDomain("https://bbc.co.uk"), "bbc.co.uk");
+});
+
+test("subdomain + country TLD — shop.amazon.co.uk", () => {
+  assertEqual(getRootDomain("https://shop.amazon.co.uk"), "amazon.co.uk");
+});
+
+test("chrome:// returns null", () => {
+  assertNull(getRootDomain("chrome://newtab/"));
+});
+
+test("ftp:// returns null", () => {
+  assertNull(getRootDomain("ftp://example.com"));
+});
+
+test("invalid URL returns null", () => {
+  assertNull(getRootDomain("not a url"));
+});
+
+test("http scheme works", () => {
+  assertEqual(getRootDomain("http://example.com/path"), "example.com");
+});
+
+// ─── formatSessionTime ────────────────────────────────────────────────────────
+
+console.log("\nformatSessionTime");
+
+test("under 1 minute → 'Saved just now'", () => {
+  const savedAt = Date.now() - 30_000;
+  assertEqual(formatSessionTime(savedAt), "Saved just now");
+});
+
+test("exactly 1 minute → singular", () => {
+  const savedAt = Date.now() - 60_000;
+  assertEqual(formatSessionTime(savedAt), "Saved 1 minute ago");
+});
+
+test("5 minutes → plural", () => {
+  const savedAt = Date.now() - 5 * 60_000;
+  assertEqual(formatSessionTime(savedAt), "Saved 5 minutes ago");
+});
+
+test("59 minutes → still uses minutes", () => {
+  const savedAt = Date.now() - 59 * 60_000;
+  assertEqual(formatSessionTime(savedAt), "Saved 59 minutes ago");
+});
+
+test("over an hour ago on the same day names today", () => {
+  const now = new Date(2026, 10, 30, 15, 0).getTime();
+  const savedAt = new Date(2026, 10, 30, 13, 30).getTime();
+  assertEqual(formatSessionTime(savedAt, now), "Saved today at 13:30");
+});
+
+test("a save from before midnight reads as yesterday, not today", () => {
+  const now = new Date(2026, 10, 30, 0, 30).getTime();
+  const savedAt = new Date(2026, 10, 29, 23, 0).getTime();
+  assertEqual(formatSessionTime(savedAt, now), "Saved yesterday at 23:00");
+});
+
+test("an older save in the same year shows day and month", () => {
+  const now = new Date(2026, 10, 30, 15, 0).getTime();
+  const savedAt = new Date(2026, 10, 27, 9, 5).getTime();
+  assertEqual(formatSessionTime(savedAt, now), "Saved on 27 Nov at 09:05");
+});
+
+test("a save from a previous year includes the year", () => {
+  const now = new Date(2026, 0, 3, 15, 0).getTime();
+  const savedAt = new Date(2025, 11, 30, 9, 5).getTime();
+  assertEqual(formatSessionTime(savedAt, now), "Saved on 30 Dec 2025 at 09:05");
+});
+
+test("yesterday is a calendar day, not 24 hours: 1 Jan reads 31 Dec as yesterday", () => {
+  const now = new Date(2026, 0, 1, 10, 0).getTime();
+  const savedAt = new Date(2025, 11, 31, 8, 0).getTime();
+  assertEqual(formatSessionTime(savedAt, now), "Saved yesterday at 08:00");
+});
+
+// ─── displayName ─────────────────────────────────────────────────────────────
+
+console.log("\ndisplayName");
+
+test("strips TLD and capitalises", () => {
+  assertEqual(displayName("google.com"), "Google");
+});
+
+test("strips multi-part TLD", () => {
+  assertEqual(displayName("amazon.co.uk"), "Amazon");
+});
+
+test("single word capitalised", () => {
+  assertEqual(displayName("github"), "Github");
+});
+
+test("empty string returns empty string", () => {
+  assertEqual(displayName(""), "");
+});
+
+test("null returns empty string", () => {
+  assertEqual(displayName(null), "");
+});
+
+test("undefined returns empty string", () => {
+  assertEqual(displayName(undefined), "");
+});
+
+// ─── escapeHtml ───────────────────────────────────────────────────────────────
+
+console.log("\nescapeHtml");
+
+test("escapes <", () => {
+  assertEqual(escapeHtml("<div>"), "&lt;div&gt;");
+});
+
+test("escapes &", () => {
+  assertEqual(escapeHtml("a & b"), "a &amp; b");
+});
+
+test("escapes quotes", () => {
+  assertEqual(escapeHtml('say "hi"'), "say &quot;hi&quot;");
+});
+
+test("no-op on safe string", () => {
+  assertEqual(escapeHtml("hello world"), "hello world");
+});
+
+test("coerces non-strings", () => {
+  assertEqual(escapeHtml(42), "42");
+});
+
+// ─── formatUrl ───────────────────────────────────────────────────────────────
+
+console.log("\nformatUrl");
+
+test("strips www and trailing slash", () => {
+  assertEqual(formatUrl("https://www.google.com/"), "google.com");
+});
+
+test("preserves path", () => {
+  assertEqual(formatUrl("https://github.com/user/repo"), "github.com/user/repo");
+});
+
+test("strips www with path", () => {
+  assertEqual(formatUrl("https://www.example.com/about"), "example.com/about");
+});
+
+test("returns raw string on invalid URL", () => {
+  assertEqual(formatUrl("not a url"), "not a url");
+});
+
+// ─── groupTabsByDomain (planning) ────────────────────────────────────────────
+
+console.log("\ngroupTabsByDomain: planning");
+
+const NO_GROUP = -1;
+const noOwnedGroups = new Map();
+const tab = (id, url, extra = {}) =>
+  ({ id, url, title: "Page", pinned: false, groupId: NO_GROUP, ...extra });
+
+test("two loose tabs on the same root domain get a new group", () => {
+  const plan = planDomainGrouping(
+    [tab(1, "https://google.com/search"), tab(2, "https://google.com/maps")],
+    noOwnedGroups
+  );
+  assertEqual(JSON.stringify(plan.create), JSON.stringify([{ domain: "google.com", tabIds: [1, 2] }]));
+  assertEqual(plan.addTo.length, 0);
+});
+
+test("www. and subdomains land in the same new group", () => {
+  const plan = planDomainGrouping(
+    [tab(1, "https://www.google.com/"), tab(2, "https://mail.google.com/"), tab(3, "https://drive.google.com/")],
+    noOwnedGroups
+  );
+  assertEqual(plan.create.length, 1);
+  assertEqual(plan.create[0].tabIds.length, 3);
+});
+
+test("a single loose tab does not get a group of its own", () => {
+  const plan = planDomainGrouping([tab(1, "https://unique.com/")], noOwnedGroups);
+  assertEqual(plan.create.length, 0);
+  assertEqual(plan.addTo.length, 0);
+});
+
+test("a single loose tab joins the Tabby group that already exists for its domain", () => {
+  const plan = planDomainGrouping([tab(1, "https://google.com/")], new Map([["google.com", 99]]));
+  assertEqual(JSON.stringify(plan.addTo), JSON.stringify([{ groupId: 99, tabIds: [1] }]));
+  assertEqual(plan.create.length, 0);
+});
+
+test("a tab already in its domain's Tabby group stays put", () => {
+  const plan = planDomainGrouping(
+    [tab(1, "https://google.com/", { groupId: 99 }), tab(2, "https://google.com/")],
+    new Map([["google.com", 99]])
+  );
+  assertEqual(JSON.stringify(plan.addTo), JSON.stringify([{ groupId: 99, tabIds: [2] }]));
+});
+
+test("a tab in a Tabby group for another domain moves to its own domain's group", () => {
+  const owned = new Map([["google.com", 99], ["github.com", 98]]);
+  const plan = planDomainGrouping([tab(1, "https://github.com/", { groupId: 99 })], owned);
+  assertEqual(JSON.stringify(plan.addTo), JSON.stringify([{ groupId: 98, tabIds: [1] }]));
+});
+
+test("tabs in a group the user made are never moved, even when the domains match", () => {
+  const plan = planDomainGrouping(
+    [tab(1, "https://google.com/", { groupId: 7 }), tab(2, "https://google.com/", { groupId: 7 })],
+    noOwnedGroups
+  );
+  assertEqual(plan.create.length, 0);
+  assertEqual(plan.addTo.length, 0);
+});
+
+test("a user group is not merged into the Tabby group for the same domain", () => {
+  const plan = planDomainGrouping(
+    [tab(1, "https://google.com/", { groupId: 7 })],
+    new Map([["google.com", 99]])
+  );
+  assertEqual(plan.addTo.length, 0);
+});
+
+test("pinned tabs are never grouped", () => {
+  const plan = planDomainGrouping(
+    [tab(1, "https://google.com/", { pinned: true }), tab(2, "https://google.com/")],
+    noOwnedGroups
+  );
+  assertEqual(plan.create.length, 0, "only one movable tab left, so no new group");
+});
+
+test("New Tab pages are never grouped, by URL or by title", () => {
+  const plan = planDomainGrouping(
+    [tab(1, "chrome://newtab/", { title: "New Tab" }), tab(2, "https://example.com/", { title: "New Tab" }),
+     tab(3, "https://example.com/")],
+    noOwnedGroups
+  );
+  assertEqual(plan.create.length, 0);
+});
+
+test("non-web URLs are never grouped", () => {
+  const plan = planDomainGrouping(
+    [tab(1, "chrome-extension://abc/options.html"), tab(2, "chrome-extension://abc/other.html"),
+     tab(3, "file:///home/user/a.html"), tab(4, "file:///home/user/b.html")],
+    noOwnedGroups
+  );
+  assertEqual(plan.create.length, 0);
+});
+
+console.log("\ngroupTabsByDomain: group ownership");
+
+test("a group Tabby created and the user left alone is owned", () => {
+  const owned = findOwnedDomainGroups([{ id: 99, title: "google.com" }], { 99: "google.com" });
+  assertEqual(owned.get("google.com"), 99);
+});
+
+test("a group Tabby created but the user renamed is no longer owned", () => {
+  const owned = findOwnedDomainGroups([{ id: 99, title: "Research" }], { 99: "google.com" });
+  assertEqual(owned.size, 0);
+});
+
+test("a user group titled like a domain is not owned", () => {
+  const owned = findOwnedDomainGroups([{ id: 7, title: "google.com" }], {});
+  assertEqual(owned.size, 0);
+});
+
+// ─── runHibernationCheck (filter logic) ──────────────────────────────────────
+
+console.log("\nrunHibernationCheck — filter logic");
+
+const OLD  = Date.now() - 2 * 60 * 60 * 1000; // 2 hours ago — beyond threshold
+const NEW  = Date.now() - 5 * 60 * 1000;       // 5 minutes ago — within threshold
+const CUTOFF = Date.now() - 30 * 60 * 1000;    // 30-minute cutoff
+
+test("active tab is skipped", () => {
+  const tabs = [{ id: 1, active: true, pinned: false, discarded: false, audible: false }];
+  assertEqual(getHibernatableTabs(tabs, { 1: OLD }, CUTOFF).length, 0);
+});
+
+test("pinned tab is skipped", () => {
+  const tabs = [{ id: 1, active: false, pinned: true, discarded: false, audible: false }];
+  assertEqual(getHibernatableTabs(tabs, { 1: OLD }, CUTOFF).length, 0);
+});
+
+test("already-discarded tab is skipped", () => {
+  const tabs = [{ id: 1, active: false, pinned: false, discarded: true, audible: false }];
+  assertEqual(getHibernatableTabs(tabs, { 1: OLD }, CUTOFF).length, 0);
+});
+
+test("audible tab is skipped", () => {
+  const tabs = [{ id: 1, active: false, pinned: false, discarded: false, audible: true }];
+  assertEqual(getHibernatableTabs(tabs, { 1: OLD }, CUTOFF).length, 0);
+});
+
+test("tab accessed within threshold is skipped", () => {
+  const tabs = [{ id: 1, active: false, pinned: false, discarded: false, audible: false }];
+  assertEqual(getHibernatableTabs(tabs, { 1: NEW }, CUTOFF).length, 0);
+});
+
+test("tab accessed before cutoff is hibernatable", () => {
+  const tabs = [{ id: 1, active: false, pinned: false, discarded: false, audible: false }];
+  assertEqual(getHibernatableTabs(tabs, { 1: OLD }, CUTOFF).length, 1);
+});
+
+test("tab with no access time and no lastAccessed is skipped", () => {
+  const tabs = [{ id: 1, active: false, pinned: false, discarded: false, audible: false }];
+  assertEqual(getHibernatableTabs(tabs, {}, CUTOFF).length, 0);
+});
+
+test("tab falls back to lastAccessed when no stored time", () => {
+  const tabs = [{ id: 1, active: false, pinned: false, discarded: false, audible: false, lastAccessed: OLD }];
+  assertEqual(getHibernatableTabs(tabs, {}, CUTOFF).length, 1);
+});
+
+test("mixed tabs: only eligible ones returned", () => {
+  const tabs = [
+    { id: 1, active: true,  pinned: false, discarded: false, audible: false }, // active → skip
+    { id: 2, active: false, pinned: false, discarded: false, audible: false }, // old → hibernate
+    { id: 3, active: false, pinned: false, discarded: false, audible: false }, // new → skip
+    { id: 4, active: false, pinned: true,  discarded: false, audible: false }, // pinned → skip
+  ];
+  const times = { 1: OLD, 2: OLD, 3: NEW, 4: OLD };
+  const result = getHibernatableTabs(tabs, times, CUTOFF);
+  assertEqual(result.length, 1);
+  assertEqual(result[0].id, 2);
+});
+
+// ─── saveSession (serialization) ─────────────────────────────────────────────
+
+console.log("\nsaveSession — serialization");
+
+const NOW = 1_700_000_000_000;
+
+const sampleWindows = [
+  {
+    id: 1,
+    tabs: [
+      { url: "https://google.com", title: "Google", pinned: false, groupId: -1 },
+      { url: "https://github.com", title: "GitHub", pinned: true,  groupId: 10 },
+    ],
+  },
+];
+
+const sampleGroups = [
+  { id: 10, title: "Dev", color: "blue", windowId: 1 },
+];
+
+test("savedAt is set correctly", () => {
+  const s = buildSessionPayload(sampleWindows, sampleGroups, NOW);
+  assertEqual(s.savedAt, NOW);
+});
+
+test("windows shape is correct", () => {
+  const s = buildSessionPayload(sampleWindows, sampleGroups, NOW);
+  assertEqual(s.windows.length, 1);
+  assertEqual(s.windows[0].id, 1);
+  assertEqual(s.windows[0].tabs.length, 2);
+});
+
+test("tab fields serialized correctly", () => {
+  const s = buildSessionPayload(sampleWindows, sampleGroups, NOW);
+  const tab = s.windows[0].tabs[1];
+  assertEqual(tab.url, "https://github.com");
+  assertEqual(tab.title, "GitHub");
+  assertEqual(tab.pinned, true);
+  assertEqual(tab.groupId, 10);
+});
+
+test("groups shape is correct", () => {
+  const s = buildSessionPayload(sampleWindows, sampleGroups, NOW);
+  assertEqual(s.groups.length, 1);
+  const g = s.groups[0];
+  assertEqual(g.id, 10);
+  assertEqual(g.name, "Dev");
+  assertEqual(g.color, "blue");
+  assertEqual(g.windowId, 1);
+});
+
+test("empty windows and groups produce minimal payload", () => {
+  const s = buildSessionPayload([], [], NOW);
+  assertEqual(s.windows.length, 0);
+  assertEqual(s.groups.length, 0);
+  assertEqual(s.savedAt, NOW);
+});
+
+// ─── Snapshot payload ────────────────────────────────────────────────────────
+
+console.log("\nsnapshot payload");
+
+test("snapshot carries its id and browser session id", () => {
+  const s = buildSessionPayload(sampleWindows, sampleGroups, NOW, { id: "snap-1", sessionId: "browser-a" });
+  assertEqual(s.id, "snap-1");
+  assertEqual(s.sessionId, "browser-a");
+});
+
+test("a collapsed group is remembered as collapsed", () => {
+  const s = buildSessionPayload(sampleWindows, [{ ...sampleGroups[0], collapsed: true }], NOW);
+  assertEqual(s.groups[0].collapsed, true);
+});
+
+test("summary counts windows, tabs and groups", () => {
+  const s = buildSessionPayload(sampleWindows, sampleGroups, NOW);
+  assertEqual(JSON.stringify(summarizeSnapshot(s)), JSON.stringify({ windows: 1, tabs: 2, groups: 1 }));
+});
+
+test("description leaves out a single window and zero groups", () => {
+  assertEqual(describeSnapshot({ windows: 1, tabs: 1, groups: 0 }), "1 tab");
+  assertEqual(describeSnapshot({ windows: 3, tabs: 61, groups: 7 }), "3 windows, 61 tabs, 7 groups");
+});
+
+// ─── Restore planning ────────────────────────────────────────────────────────
+
+console.log("\nrestore planning");
+
+const snap = (windows, groups = []) => ({ id: "s", sessionId: "b", savedAt: NOW, windows, groups });
+const t = (url, extra = {}) => ({ url, title: url, pinned: false, groupId: -1, ...extra });
+
+test("each window is restored as its own window, in its original tab order", () => {
+  const plan = planRestore(snap([
+    { tabs: [t("https://a.com"), t("https://b.com")] },
+    { tabs: [t("https://c.com")] },
+  ]));
+  assertEqual(plan.windows.length, 2);
+  assertEqual(plan.windows[0].tabs.map(x => x.url).join(), "https://a.com,https://b.com");
+  assertEqual(plan.windows[1].tabs.map(x => x.url).join(), "https://c.com");
+});
+
+test("pages an extension cannot open are listed as skipped, not dropped silently", () => {
+  const plan = planRestore(snap([{ tabs: [
+    t("https://a.com"), t("chrome://settings/"), t("file:///tmp/x.html"), t(""),
+  ] }]));
+  assertEqual(plan.windows[0].tabs.length, 1);
+  assertEqual(plan.skipped.map(x => x.url).join(), "chrome://settings/,file:///tmp/x.html,");
+});
+
+test("a window with nothing restorable is not recreated", () => {
+  const plan = planRestore(snap([{ tabs: [t("chrome://newtab/")] }, { tabs: [t("https://a.com")] }]));
+  assertEqual(plan.windows.length, 1);
+  assertEqual(plan.skipped.length, 1);
+});
+
+test("groups come back with their name, color and collapsed state", () => {
+  const plan = planRestore(snap(
+    [{ tabs: [t("https://a.com", { groupId: 10 }), t("https://b.com", { groupId: 10 }), t("https://c.com")] }],
+    [{ id: 10, name: "Dev", color: "blue", collapsed: true, windowId: 1 }],
+  ));
+  assertEqual(JSON.stringify(plan.windows[0].groups),
+    JSON.stringify([{ id: 10, name: "Dev", color: "blue", collapsed: true }]));
+  assertEqual(plan.windows[0].tabs.map(x => x.groupId).join(), "10,10,-1");
+});
+
+test("pinned tabs stay pinned and lose their group, since Chrome cannot group pinned tabs", () => {
+  const plan = planRestore(snap(
+    [{ tabs: [t("https://a.com", { pinned: true, groupId: 10 })] }],
+    [{ id: 10, name: "Dev", color: "blue" }],
+  ));
+  assertEqual(plan.windows[0].tabs[0].pinned, true);
+  assertEqual(plan.windows[0].tabs[0].groupId, -1);
+  assertEqual(plan.windows[0].groups.length, 0);
+});
+
+test("a tab pointing at a group missing from the snapshot is restored ungrouped", () => {
+  const plan = planRestore(snap([{ tabs: [t("https://a.com", { groupId: 99 })] }]));
+  assertEqual(plan.windows[0].tabs[0].groupId, -1);
+});
+
+// ─── Snapshot history ────────────────────────────────────────────────────────
+
+console.log("\nsnapshot history");
+
+const HOUR = 60 * 60 * 1000;
+const DAY = 24 * HOUR;
+const entry = (id, savedAt, sessionId = "now", urls = [id]) =>
+  ({ id, sessionId, savedAt, windows: [{ tabs: urls.map(u => t(`https://${u}.com`)) }], groups: [] });
+
+test("a snapshot whose tabs changed is added on top of the history", () => {
+  const history = recordSnapshot([entry("old", NOW - HOUR)], entry("new", NOW));
+  assertEqual(history.map(s => s.id).join(), "new,old");
+});
+
+test("when only titles changed, the newest entry is refreshed instead of adding one", () => {
+  const before = entry("a", NOW - 60_000, "now", ["x"]);
+  const after = { ...entry("b", NOW, "now", ["x"]) };
+  after.windows[0].tabs[0].title = "(3) Inbox";
+  const history = recordSnapshot([before], after);
+  assertEqual(history.length, 1);
+  assertEqual(history[0].id, "a", "keeps its id");
+  assertEqual(history[0].savedAt, NOW);
+  assertEqual(history[0].windows[0].tabs[0].title, "(3) Inbox");
+});
+
+test("an identical snapshot from an earlier browser session is never overwritten", () => {
+  const previous = entry("prev", NOW - HOUR, "yesterday", ["x"]);
+  const history = recordSnapshot([previous], entry("cur", NOW, "now", ["x"]));
+  assertEqual(history.map(s => s.id).join(), "cur,prev");
+  assertEqual(history[1].savedAt, NOW - HOUR);
+});
+
+test("the newest 20 snapshots are kept", () => {
+  const history = Array.from({ length: 25 }, (_, i) => entry(`s${i}`, NOW - i * 60_000));
+  const kept = pruneSnapshots(history, NOW);
+  assert(kept.length >= 20);
+  assert(kept.slice(0, 20).every((s, i) => s.id === `s${i}`));
+});
+
+test("a burst of snapshots after startup cannot push out the previous session's last one", () => {
+  const current = Array.from({ length: 40 }, (_, i) => entry(`c${i}`, NOW - i * 2_000, "now"));
+  const previousLast = entry("prev-last", NOW - 2 * HOUR, "yesterday");
+  const previousOlder = entry("prev-older", NOW - 3 * HOUR, "yesterday");
+  const kept = pruneSnapshots([...current, previousLast, previousOlder], NOW);
+  assert(kept.some(s => s.id === "prev-last"), "previous session's last snapshot kept");
+  assert(!kept.some(s => s.id === "prev-older"), "older snapshots of that session can go");
+});
+
+test("only the latest 5 browser sessions keep a guaranteed snapshot", () => {
+  const filler = Array.from({ length: 20 }, (_, i) => entry(`f${i}`, NOW - i * 1000, "now"));
+  const sessions = Array.from({ length: 7 }, (_, i) => entry(`b${i}`, NOW - (i + 1) * 30 * DAY, `browser-${i}`));
+  const kept = pruneSnapshots([...filler, ...sessions], NOW).map(s => s.id);
+  assert(kept.includes("b3"), "4th older session kept (5 sessions counting the current one)");
+  assert(!kept.includes("b4") && !kept.includes("b6"), "sessions beyond 5 are dropped");
+});
+
+test("the last snapshot of each of the last 7 days is kept", () => {
+  const now = new Date(2026, 10, 30, 12, 0).getTime();
+  const filler = Array.from({ length: 20 }, (_, i) => entry(`f${i}`, now - i * 1000, "same"));
+  const daily = [1, 2, 6, 7].map(d => entry(`d${d}`, new Date(2026, 10, 30 - d, 18, 0).getTime(), "same"));
+  const earlierSameDay = entry("d1-early", new Date(2026, 10, 29, 9, 0).getTime(), "same");
+  const kept = pruneSnapshots([...filler, daily[0], earlierSameDay, ...daily.slice(1)], now).map(s => s.id);
+  assert(kept.includes("d1") && kept.includes("d2") && kept.includes("d6"), "days within the week kept");
+  assert(!kept.includes("d1-early"), "only the last snapshot of a day is guaranteed");
+  assert(!kept.includes("d7"), "a snapshot from 8 calendar days ago is not guaranteed");
+});
+
+test("over budget, the oldest snapshots are dropped first", () => {
+  const history = Array.from({ length: 10 }, (_, i) => entry(`s${i}`, NOW - i * HOUR));
+  const oneSize = new TextEncoder().encode(JSON.stringify([history[0]])).length;
+  const fitted = fitSnapshotsToBudget(history, oneSize * 3);
+  assert(fitted.length < 10);
+  assertEqual(fitted[0].id, "s0");
+  assert(fitted.every((s, i) => s.id === `s${i}`), "keeps a contiguous newest run");
+});
+
+test("the newest snapshot is kept even when it alone is over budget", () => {
+  const fitted = fitSnapshotsToBudget([entry("big", NOW), entry("old", NOW - HOUR)], 10);
+  assertEqual(fitted.map(s => s.id).join(), "big");
+});
+
+test("previous session means the newest snapshot from another browser session", () => {
+  const history = [entry("c1", NOW, "now"), entry("p1", NOW - HOUR, "yesterday"), entry("p0", NOW - 2 * HOUR, "older")];
+  assertEqual(findPreviousSessionSnapshot(history, "now").id, "p1");
+  assertNull(findPreviousSessionSnapshot([entry("c1", NOW, "now")], "now"));
+});
+
+test("the 0.1.0 lastSession becomes the first history entry, from an earlier session", () => {
+  const legacy = buildSessionPayload(sampleWindows, sampleGroups, NOW);
+  const history = migrateLegacySession(legacy);
+  assertEqual(history.length, 1);
+  assertEqual(history[0].sessionId, "legacy");
+  assertEqual(history[0].id, `legacy-${NOW}`);
+  assertEqual(migrateLegacySession(undefined).length, 0);
+});
+
+// ─── Consent ─────────────────────────────────────────────────────────────────
+
+console.log("\nconsent");
+
+test("nothing is collected before the user decides", () => {
+  assertEqual(hasConsent(undefined), false);
+  assertEqual(needsConsentDecision(undefined), true);
+});
+
+test("accepting the current disclosure grants consent and stops asking", () => {
+  const consent = { status: "granted", version: CONSENT_VERSION };
+  assertEqual(hasConsent(consent), true);
+  assertEqual(needsConsentDecision(consent), false);
+});
+
+test("declining the current disclosure is remembered, not asked again", () => {
+  const consent = { status: "declined", version: CONSENT_VERSION };
+  assertEqual(hasConsent(consent), false);
+  assertEqual(needsConsentDecision(consent), false);
+});
+
+test("consent given to an older disclosure no longer counts and is asked again", () => {
+  const consent = { status: "granted", version: CONSENT_VERSION - 1 };
+  assertEqual(hasConsent(consent), false);
+  assertEqual(needsConsentDecision(consent), true);
+});
+
+// ─── Hibernation threshold ───────────────────────────────────────────────────
+
+console.log("\nhibernation threshold");
+
+test("with nothing stored the threshold is the 30 minute default", () => {
+  assertEqual(resolveHibernateAfterMs(undefined), DEFAULT_HIBERNATE_AFTER_MS);
+});
+
+test("a stored choice is used as is", () => {
+  assertEqual(resolveHibernateAfterMs(60 * 60 * 1000), 60 * 60 * 1000);
+});
+
+test("Never is stored as 0 and kept, not replaced by the default", () => {
+  assertEqual(resolveHibernateAfterMs(0), 0);
+});
+
+test("a value that is not one of the options falls back to the default", () => {
+  assertEqual(resolveHibernateAfterMs(42), DEFAULT_HIBERNATE_AFTER_MS);
+  assertEqual(resolveHibernateAfterMs("1800000"), DEFAULT_HIBERNATE_AFTER_MS);
+});
+
+// ─── Stats ───────────────────────────────────────────────────────────────────
+
+console.log("\nstats");
+
+test("sleeping tabs are split between Tabby and Chrome", () => {
+  const tabs = [
+    { id: 1, discarded: true }, { id: 2, discarded: true },
+    { id: 3, discarded: true }, { id: 4, discarded: false },
+  ];
+  const counts = countTabs(tabs, { 1: true, 2: true });
+  assertEqual(JSON.stringify(counts),
+    JSON.stringify({ open: 4, asleep: 3, asleepByTabby: 2, asleepByChrome: 1 }));
+});
+
+test("a tab Tabby put to sleep that has since woken up is not counted as asleep", () => {
+  const counts = countTabs([{ id: 1, discarded: false }], { 1: true });
+  assertEqual(counts.asleep, 0);
+  assertEqual(counts.asleepByTabby, 0);
+});
+
+// ─── Summary ─────────────────────────────────────────────────────────────────
+
+console.log(`\n${"─".repeat(50)}`);
+console.log(`${passed + failed} tests: ${passed} passed, ${failed} failed`);
+process.exit(failed > 0 ? 1 : 0);
