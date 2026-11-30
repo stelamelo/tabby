@@ -12,11 +12,13 @@ import {
   HIBERNATE_OPTIONS,
   STORAGE_KEYS,
   countTabs,
+  describeAction,
   describeSnapshot,
   displayName,
   escapeHtml,
   findOwnedDomainGroups,
   findPreviousSessionSnapshot,
+  formatActionTime,
   formatSessionTime,
   formatUrl,
   groupedShare,
@@ -70,6 +72,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupOnboardingControls();
   setupSettings();
   setupHistory();
+  setupChanges();
 
   // Consent decides what the rest of the popup shows, so it loads first.
   const store = await chrome.storage.local.get([STORAGE_KEYS.consent, STORAGE_KEYS.onboardingComplete]);
@@ -430,7 +433,7 @@ function requestDiscard(tabIds) {
 
 async function hibernateTab(tabId) {
   try {
-    await requestDiscard([tabId]);
+    offerUndo((await requestDiscard([tabId]))?.action);
   } catch (err) {
     console.error("hibernateTab error:", err);
   }
@@ -442,7 +445,7 @@ async function hibernateAllInactive() {
   if (btn) { btn.disabled = true; btn.textContent = "Hibernating..."; }
 
   try {
-    await requestDiscard(allTabs.filter(isSleepCandidate).map(t => t.id));
+    offerUndo((await requestDiscard(allTabs.filter(isSleepCandidate).map(t => t.id)))?.action);
   } catch (err) {
     console.error("hibernateAllInactive error:", err);
   }
@@ -505,6 +508,7 @@ async function groupTabsByDomain() {
   // Without consent nothing is recorded, so Tabby owns no groups: it still
   // groups loose tabs, and never touches a group again once created.
   let ownedGroupTitles = null;
+  const changes = []; // for undo: { groupId, title, created, tabIds }
 
   try {
     const store = consentGranted ? await chrome.storage.session.get(STORAGE_KEYS.ownedGroups) : {};
@@ -519,6 +523,7 @@ async function groupTabsByDomain() {
 
       for (const { groupId, tabIds } of addTo) {
         await chrome.tabs.group({ tabIds, groupId });
+        changes.push({ groupId, title: ownedGroupTitles[groupId], created: false, tabIds });
       }
 
       // New groups only get a color at creation; existing groups keep theirs.
@@ -526,6 +531,7 @@ async function groupTabsByDomain() {
       for (const { domain, tabIds } of create) {
         const groupId = await chrome.tabs.group({ tabIds, createProperties: { windowId: win.id } });
         const color = GROUP_COLORS[colorIndex++ % GROUP_COLORS.length];
+        changes.push({ groupId, title: domain, created: true, tabIds });
         await chrome.tabGroups.update(groupId, { title: domain, color });
         ownedGroupTitles[groupId] = domain;
       }
@@ -538,6 +544,11 @@ async function groupTabsByDomain() {
     if (ownedGroupTitles && consentGranted) {
       await saveOwnedGroups(ownedGroupTitles).catch(err =>
         console.error("saveOwnedGroups error:", err));
+    }
+    if (changes.length > 0) {
+      const action = { kind: "group", source: "site", groups: changes };
+      const logged = await chrome.runtime.sendMessage({ type: "tabby:log-action", action }).catch(() => null);
+      offerUndo(logged?.action ?? action);
     }
     await loadTabs();
     if (btn) { btn.disabled = false; btn.textContent = "Group tabs"; }
@@ -653,6 +664,7 @@ async function requestRestore(snapshot, btn, statusEl) {
 
   lastRestoredId = snapshot.id;
   statusEl.textContent = describeRestoreResult(result);
+  offerUndo(result.action);
   await loadTabs();
 }
 
@@ -662,6 +674,89 @@ function describeRestoreResult({ windows, tabs, skipped }) {
   const examples = skipped.slice(0, 3).map(t => t.url || "an empty tab").join(", ");
   const more = skipped.length > 3 ? ` and ${skipped.length - 3} more` : "";
   return `${opened} Skipped ${skipped.length} that Chrome does not let extensions open: ${examples}${more}.`;
+}
+
+// ─── Undo ─────────────────────────────────────────────────────────────────────
+// INV-3: whatever Tabby changes can be taken back from here. The bar offers
+// the change just made from this popup; "Recent changes" lists everything the
+// service worker logged in this browser session, including what Tabby did on
+// its own (auto-sleep, task groups).
+
+// Sends a logged action by id, so the worker can tell it was already undone,
+// and the action itself for when there is no log (no consent).
+async function requestUndo(action) {
+  try {
+    return await chrome.runtime.sendMessage({ type: "tabby:undo", actionId: action.id, action });
+  } catch (err) {
+    return { error: String(err) };
+  }
+}
+
+function describeUndoResult(result) {
+  if (result?.error) return `Could not undo: ${result.error}`;
+  const parts = [
+    result.ungrouped ? `ungrouped ${result.ungrouped}` : null,
+    result.woken ? `woke ${result.woken}` : null,
+    result.closed ? `closed ${result.closed}` : null,
+  ].filter(Boolean);
+  return parts.length ? `Undone: ${parts.join(", ")}.` : "Nothing left to undo.";
+}
+
+function offerUndo(action) {
+  const bar = document.getElementById("undo-bar");
+  if (!action) return;
+  bar.hidden = false;
+  document.getElementById("undo-text").textContent = describeAction(action);
+  const btn = document.getElementById("undo-action");
+  btn.hidden = false;
+  btn.disabled = false;
+  btn.onclick = async () => {
+    btn.disabled = true;
+    const result = await requestUndo(action);
+    document.getElementById("undo-text").textContent = describeUndoResult(result);
+    btn.hidden = true;
+    await loadTabs();
+  };
+}
+
+function setupChanges() {
+  document.getElementById("btn-changes").addEventListener("click", openChanges);
+  document.getElementById("changes-close").addEventListener("click", () => {
+    document.getElementById("changes").classList.add("hidden");
+  });
+}
+
+async function openChanges() {
+  const store = consentGranted ? await chrome.storage.session.get(STORAGE_KEYS.undoLog) : {};
+  const log = store[STORAGE_KEYS.undoLog] ?? [];
+  const list = document.getElementById("changes-list");
+
+  list.innerHTML = log.length === 0
+    ? `<p class="settings-text changes-empty">Nothing yet. Groups and sleeping tabs Tabby creates in this browser session show up here.</p>`
+    : log.map((action, index) => `
+      <div class="history-row" data-index="${index}">
+        <div class="history-info">
+          <div class="history-time">${escapeHtml(describeAction(action))}</div>
+          <div class="history-meta">${escapeHtml(formatActionTime(action.at))}${action.source === "timer" || action.source === "task" ? " · automatic" : ""}</div>
+          <div class="history-status"></div>
+        </div>
+        <button class="btn-restore" ${action.undoneAt ? "disabled" : ""}>${action.undoneAt ? "Undone" : "Undo"}</button>
+      </div>`).join("");
+
+  list.querySelectorAll(".history-row").forEach(row => {
+    const action = log[Number(row.dataset.index)];
+    const btn = row.querySelector(".btn-restore");
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const result = await requestUndo(action);
+      row.querySelector(".history-status").textContent = describeUndoResult(result);
+      btn.textContent = result?.error ? "Undo" : "Undone";
+      btn.disabled = !result?.error;
+      await loadTabs();
+    };
+  });
+
+  document.getElementById("changes").classList.remove("hidden");
 }
 
 // ─── History ──────────────────────────────────────────────────────────────────

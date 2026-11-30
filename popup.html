@@ -567,8 +567,17 @@
       flex-shrink: 0;
     }
 
-    .session-bar.hidden {
+    .session-bar.hidden,
+    .undo-bar[hidden] {
       display: none;
+    }
+
+    .undo-bar [hidden] {
+      display: none;
+    }
+
+    .changes-empty {
+      padding: 14px;
     }
 
     .session-info {
@@ -901,6 +910,11 @@
         <div class="stat-divider"></div>
         <div class="stat"><strong id="stat-sleeping">-</strong> sleeping</div>
       </div>
+      <button class="btn-settings" id="btn-changes" title="Recent changes" aria-label="Recent changes">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M3 6h7a3.5 3.5 0 0 1 0 7H6"/><path d="M5.5 3.5 3 6l2.5 2.5"/>
+        </svg>
+      </button>
       <button class="btn-settings" id="btn-settings" title="Settings" aria-label="Settings">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round">
           <line x1="2" y1="4" x2="14" y2="4"/><circle cx="10" cy="4" r="1.6" fill="var(--bg)"/>
@@ -1029,6 +1043,11 @@
     </div>
   </div>
 
+  <div class="session-bar undo-bar" id="undo-bar" hidden>
+    <div class="session-meta" id="undo-text"></div>
+    <button class="btn-restore" id="undo-action">Undo</button>
+  </div>
+
   <div class="session-bar hidden" id="session-bar">
     <div class="session-info">
       <div class="session-label" id="session-label">Last session</div>
@@ -1046,6 +1065,14 @@
       <button class="btn-restore" id="history-close">Done</button>
     </header>
     <div class="history-list" id="history-list"></div>
+  </div>
+
+  <div id="changes" class="settings hidden">
+    <header class="header">
+      <div class="header-left"><h1>Recent changes</h1></div>
+      <button class="btn-restore" id="changes-close">Done</button>
+    </header>
+    <div class="history-list" id="changes-list"></div>
   </div>
 
   <div id="settings" class="settings hidden">

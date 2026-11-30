@@ -48,6 +48,14 @@ import {
   settleKeptGroups,
   summarizeTaskGroupStats,
   taskGroupTitle,
+  UNDO_LOG_LIMIT,
+  describeAction,
+  formatActionTime,
+  isEmptyUndoPlan,
+  isValidAction,
+  markActionUndone,
+  planUndo,
+  recordAction,
 } from "../lib/core.js";
 
 // ─── Test runner ──────────────────────────────────────────────────────────────
@@ -1014,6 +1022,93 @@ test("auto-grouping data is deleted with the rest when consent is withdrawn", ()
   assert(COLLECTED_LOCAL_KEYS.includes(STORAGE_KEYS.taskGroupStats));
   assert(COLLECTED_LOCAL_KEYS.includes(STORAGE_KEYS.autoGroupEnabled));
   assert(COLLECTED_SESSION_KEYS.includes(STORAGE_KEYS.taskState));
+});
+
+// ─── Undo (INV-3) ─────────────────────────────────────────────────────────────
+
+console.log("\nundo");
+
+const siteGrouping = {
+  id: "a1", at: 0, kind: "group", source: "site",
+  groups: [
+    { groupId: 10, title: "github.com", created: true, tabIds: [1, 2] },
+    { groupId: 20, title: "jira.com", created: false, tabIds: [3] },
+  ],
+};
+
+test("undoing a grouping ungroups only the tabs still in the group Tabby put them in", () => {
+  const live = [
+    { id: 1, groupId: 10 },
+    { id: 2, groupId: 99 },  // the user moved it to their own group since
+    { id: 3, groupId: 20 },
+  ];
+  const plan = planUndo(siteGrouping, live);
+  assertEqual(JSON.stringify(plan.ungroup), "[1,3]");
+});
+
+test("undoing a grouping skips tabs that were closed since", () => {
+  assertEqual(JSON.stringify(planUndo(siteGrouping, [{ id: 3, groupId: 20 }]).ungroup), "[3]");
+});
+
+test("undoing a sleep wakes only tabs that are still asleep", () => {
+  const action = { kind: "sleep", source: "manual", tabIds: [1, 2, 3] };
+  const live = [{ id: 1, discarded: true }, { id: 2, discarded: false }];
+  assertEqual(JSON.stringify(planUndo(action, live).wake), "[1]");
+});
+
+test("undoing a restore closes the reopened tabs still open, not whole windows", () => {
+  const action = { kind: "restore", snapshotId: "s1", tabIds: [5, 6, 7] };
+  const live = [{ id: 5, windowId: 2 }, { id: 7, windowId: 2 }, { id: 8, windowId: 2 }];
+  const plan = planUndo(action, live);
+  assertEqual(JSON.stringify(plan.close), "[5,7]", "tab 8, opened by the user in that window, stays");
+});
+
+test("an undo with nothing left to revert is reported as empty", () => {
+  assert(isEmptyUndoPlan(planUndo(siteGrouping, [])));
+  assert(!isEmptyUndoPlan(planUndo(siteGrouping, [{ id: 1, groupId: 10 }])));
+});
+
+test("the log keeps the newest changes first, up to its limit", () => {
+  let log = [];
+  for (let i = 0; i < UNDO_LOG_LIMIT + 5; i++) log = recordAction(log, { id: `a${i}` });
+  assertEqual(log.length, UNDO_LOG_LIMIT);
+  assertEqual(log[0].id, `a${UNDO_LOG_LIMIT + 4}`);
+});
+
+test("marking a change undone touches only that entry", () => {
+  const log = markActionUndone([{ id: "a" }, { id: "b" }], "b", 123);
+  assertEqual(log[0].undoneAt, undefined);
+  assertEqual(log[1].undoneAt, 123);
+});
+
+test("changes are described the way the user saw them", () => {
+  assertEqual(describeAction(siteGrouping), "Grouped 3 tabs by site");
+  assertEqual(describeAction({ kind: "group", source: "task",
+    groups: [{ groupId: 1, title: "INC-1234", created: true, tabIds: [1, 2, 3] }] }), 'Grouped 3 tabs as "INC-1234"');
+  assertEqual(describeAction({ kind: "group", source: "task",
+    groups: [{ groupId: 1, title: "INC-1234", created: false, tabIds: [4] }] }), 'Added 1 tab to "INC-1234"');
+  assertEqual(describeAction({ kind: "sleep", source: "timer", tabIds: [1] }), "Put 1 idle tab to sleep");
+  assertEqual(describeAction({ kind: "restore", tabIds: [1, 2] }), "Reopened 2 tabs from a snapshot");
+});
+
+test("actions coming from the popup are checked before use", () => {
+  assert(isValidAction(siteGrouping));
+  assert(isValidAction({ kind: "sleep", tabIds: [1] }));
+  assert(!isValidAction(null));
+  assert(!isValidAction({ kind: "sleep", tabIds: ["1"] }), "tab IDs must be numbers");
+  assert(!isValidAction({ kind: "group", groups: [{ groupId: "x", tabIds: [1] }] }));
+  assert(!isValidAction({ kind: "close-everything", tabIds: [1] }));
+});
+
+test("change times read as minutes, then as the time of day", () => {
+  const now = new Date(2026, 11, 1, 15, 30).getTime();
+  assertEqual(formatActionTime(now - 20_000, now), "just now");
+  assertEqual(formatActionTime(now - 4 * 60_000, now), "4 min ago");
+  assertEqual(formatActionTime(new Date(2026, 11, 1, 9, 5).getTime(), now), "at 09:05");
+});
+
+test("the undo log is deleted with the rest when consent is withdrawn", () => {
+  assert(COLLECTED_SESSION_KEYS.includes(STORAGE_KEYS.undoLog));
 });
 
 // ─── Summary ─────────────────────────────────────────────────────────────────

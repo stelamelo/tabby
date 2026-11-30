@@ -16,8 +16,13 @@ import {
   emptyTaskState,
   forgetTab,
   groupedShare,
+  isEmptyUndoPlan,
+  isValidAction,
   isWebUrl,
+  markActionUndone,
   markEvaluated,
+  planUndo,
+  recordAction,
   planTaskGrouping,
   recordGroupApplied,
   recordGroupChange,
@@ -154,7 +159,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // Every discard Tabby makes goes through here, including the popup's buttons
 // (via the "tabby:discard" message), so the stats can tell Tabby's sleeping
 // tabs from Chrome's. Returns how many tabs were put to sleep.
-async function discardTabs(tabIds) {
+async function discardTabs(tabIds, source) {
   const results = await Promise.allSettled(tabIds.map(id => chrome.tabs.discard(id)));
   // discard() resolves to undefined when Chrome refuses, and older Chrome
   // versions give the discarded tab a new ID, so use the tab it returns.
@@ -165,12 +170,17 @@ async function discardTabs(tabIds) {
   await updateTabbyDiscarded(ids => {
     for (const id of discardedIds) ids[id] = true;
   });
-  return discardedIds.length;
+  const action = discardedIds.length > 0
+    ? await logAction({ kind: "sleep", source, tabIds: discardedIds })
+    : null;
+  return { discarded: discardedIds.length, action };
 }
 
 const MESSAGE_HANDLERS = {
-  "tabby:discard": async message => ({ discarded: await discardTabs(message.tabIds) }),
+  "tabby:discard": message => discardTabs(message.tabIds, "manual"),
   "tabby:restore": message => restoreSnapshot(message.snapshotId),
+  "tabby:log-action": async message => ({ action: await logAction(message.action) }),
+  "tabby:undo": message => undoAction(message),
 };
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -195,7 +205,7 @@ async function runHibernationCheck() {
   const cutoff = Date.now() - threshold;
   const tabs   = await chrome.tabs.query({});
 
-  await discardTabs(getHibernatableTabs(tabs, times, cutoff).map(tab => tab.id));
+  await discardTabs(getHibernatableTabs(tabs, times, cutoff).map(tab => tab.id), "timer");
 }
 
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -313,6 +323,7 @@ async function restoreSnapshot(snapshotId) {
 
   const plan = planRestore(snapshot);
   let tabCount = 0;
+  const restoredIds = [];
 
   for (const win of plan.windows) {
     // Created in the background: the popup stays open to show the result.
@@ -334,13 +345,18 @@ async function restoreSnapshot(snapshotId) {
     }
 
     // QB-4: only the first tab of each window stays loaded.
-    const discarded = (await Promise.all(tabIds.slice(1).map(discardOnceCommitted))).filter(Boolean);
+    const results = await Promise.all(tabIds.slice(1).map(discardOnceCommitted));
+    const discarded = results.filter(Boolean);
     await updateTabbyDiscarded(ids => { for (const tab of discarded) ids[tab.id] = true; });
     tabCount += tabIds.length;
+    // Older Chrome versions give a discarded tab a new ID; a failed discard
+    // keeps the one it had.
+    restoredIds.push(tabIds[0], ...tabIds.slice(1).map((id, i) => results[i]?.id ?? id));
   }
 
   await chrome.storage.session.set({ [STORAGE_KEYS.lastRestored]: snapshotId });
-  return { windows: plan.windows.length, tabs: tabCount, skipped: plan.skipped };
+  const action = await logAction({ kind: "restore", snapshotId, tabIds: restoredIds });
+  return { windows: plan.windows.length, tabs: tabCount, skipped: plan.skipped, action };
 }
 
 // Save when the service worker is about to be suspended
@@ -388,6 +404,67 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 chrome.tabs.onRemoved.addListener((tabId, { isWindowClosing }) => {
   if (!isWindowClosing) scheduleSessionSave();
 });
+
+// ─── Undo (INV-3) ─────────────────────────────────────────────────────────────
+// The log is kept here, the only writer, so the popup and the background jobs
+// cannot overwrite each other's entries. Like the other per-tab records it
+// lives in storage.session and only with consent. Without consent the popup
+// keeps the action it just made in memory and passes it back to undo it.
+
+let undoLogQueue = Promise.resolve();
+
+function updateUndoLog(mutate) {
+  const run = undoLogQueue.then(async () => {
+    if (!(await isCollectionAllowed())) return;
+    const store = await chrome.storage.session.get(STORAGE_KEYS.undoLog);
+    await chrome.storage.session.set({ [STORAGE_KEYS.undoLog]: mutate(store[STORAGE_KEYS.undoLog] ?? []) });
+  });
+  undoLogQueue = run.catch(err => console.error("undo log error:", err));
+  return run;
+}
+
+// Returns the action as logged, with its id, so callers can offer to undo it
+// even when the log itself is not kept.
+async function logAction(action) {
+  if (!isValidAction(action)) return null;
+  const entry = { ...action, id: crypto.randomUUID(), at: Date.now() };
+  await updateUndoLog(log => recordAction(log, entry));
+  return entry;
+}
+
+async function findLoggedAction(actionId) {
+  const store = await chrome.storage.session.get(STORAGE_KEYS.undoLog);
+  return (store[STORAGE_KEYS.undoLog] ?? []).find(a => a.id === actionId) ?? null;
+}
+
+// message: { actionId } for a logged action, or { action } for one the popup
+// kept in memory. Returns what was reverted.
+async function undoAction(message) {
+  // A logged action knows whether it was already undone; one the popup kept
+  // in memory (no consent, so no log) is taken as given.
+  const action = (message.actionId && await findLoggedAction(message.actionId)) || message.action;
+  if (!isValidAction(action)) return { error: "That change can no longer be undone." };
+  if (action.undoneAt) return { ungrouped: 0, woken: 0, closed: 0 };
+
+  const plan = planUndo(action, await chrome.tabs.query({}));
+  if (!isEmptyUndoPlan(plan)) {
+    if (plan.ungroup.length > 0) {
+      if (action.source === "task") await ungroupTaskTabs(plan.ungroup);
+      else await chrome.tabs.ungroup(plan.ungroup);
+    }
+    await Promise.allSettled(plan.wake.map(id => chrome.tabs.reload(id)));
+    if (plan.close.length > 0) await chrome.tabs.remove(plan.close);
+  }
+
+  if (action.kind === "restore") {
+    const store = await chrome.storage.session.get(STORAGE_KEYS.lastRestored);
+    if (store[STORAGE_KEYS.lastRestored] === action.snapshotId) {
+      await chrome.storage.session.remove(STORAGE_KEYS.lastRestored);
+    }
+  }
+  if (action.id) await updateUndoLog(log => markActionUndone(log, action.id, Date.now()));
+  return { ungrouped: plan.ungroup.length, woken: plan.wake.length, closed: plan.close.length };
+}
 
 // ─── Task grouping (E01 prototype) ────────────────────────────────────────────
 // Off by default, behind "Auto-group by task (experimental)" in the settings.
@@ -457,6 +534,21 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 
+// Undoing a task group: the tabs are marked as pulled out first, in the same
+// job, so a tab opened from them a moment later cannot regroup them before
+// the mark lands. With auto-grouping off there is nothing to mark.
+async function ungroupTaskTabs(tabIds) {
+  let ungrouped = false;
+  await runTaskJob(async state => {
+    const next = structuredClone(state);
+    for (const id of tabIds) next.pulledOut[id] = true;
+    await chrome.tabs.ungroup(tabIds);
+    ungrouped = true;
+    return { state: next };
+  });
+  if (!ungrouped) await chrome.tabs.ungroup(tabIds);
+}
+
 function countCorrections(stats, corrections) {
   if (corrections.length === 0) return stats;
   return addToStats(stats, Object.fromEntries(corrections.map(c => [c, 1])));
@@ -484,6 +576,9 @@ async function evaluateTab(tabId, state, stats) {
       for (const id of action.tabIds) {
         next = recordMembershipChange(next, { id, groupId: action.groupId }, false).state;
       }
+      await logAction({ kind: "group", source: "task", groups: [{
+        groupId: action.groupId, title: next.groups[action.groupId].title, created: false, tabIds: action.tabIds,
+      }] });
       return { state: next, stats: addToStats(stats, { joined: 1 }) };
     }
     if (action.type === "create") {
@@ -491,6 +586,9 @@ async function evaluateTab(tabId, state, stats) {
       next = recordTaskGroup(next, groupId, action.title, action.tabIds, Date.now());
       const group = await chrome.tabGroups.update(groupId, { title: action.title });
       next = recordGroupApplied(next, groupId, group);
+      await logAction({ kind: "group", source: "task", groups: [{
+        groupId, title: action.title, created: true, tabIds: action.tabIds,
+      }] });
       return { state: next, stats: addToStats(stats, { created: 1 }) };
     }
   } catch (err) {

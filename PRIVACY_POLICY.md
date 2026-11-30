@@ -35,6 +35,8 @@ Tabby also keeps the time each tab was last accessed, used to decide which tabs 
 
 While auto-grouping by task is on, Tabby also notes, for each tab, which tab opened it and when, and which of its groups each tab belongs to. That is how it knows which tabs belong to the same task and which tabs you took out of a group, so it never puts them back. These records hold tab and group IDs and times only, no URLs or titles, and are held in memory the same way.
 
+To let you undo what it does, Tabby also keeps a list of its last 20 changes in this browser session (which tabs it grouped, put to sleep or reopened, by tab and group ID, plus the group names it gave). It is held in memory the same way and cleared when you close the browser.
+
 This data never leaves your device and is deleted automatically when you uninstall the extension.
 
 ---

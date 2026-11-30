@@ -132,6 +132,15 @@ async function firstRunScenario() {
     check("Tabby records the group it created",
       Object.keys((await session("tabbyOwnedGroups")).tabbyOwnedGroups || {}).length === 1);
 
+    // INV-3: the grouping can be taken back right away, and only Tabby's part.
+    const undoText = await popup.$eval("#undo-text", el => el.textContent);
+    await popup.click("#undo-action");
+    await popup.waitForFunction(() => /Undone|Nothing/.test(document.querySelector("#undo-text").textContent));
+    const afterUndo = await evalWorker(async () => (await chrome.tabGroups.query({})).map(g => g.title));
+    check("undoing Group tabs ungroups Tabby's group and keeps the user's",
+      undoText === "Grouped 2 tabs by site" && afterUndo.length === 1 && afterUndo[0] === "localhost",
+      `${undoText} -> ${JSON.stringify(afterUndo)}`);
+
     // Hibernate inactive goes through the service worker and is attributed to Tabby.
     await popup.click("#btn-hibernate-all");
     await popup.waitForFunction(() => document.querySelector("#btn-hibernate-all").textContent.trim() === "Hibernate inactive");
@@ -139,6 +148,13 @@ async function firstRunScenario() {
     const breakdown = await popup.$eval("#sleep-breakdown", el => el.textContent);
     check("Hibernate inactive records Tabby's discards", discarded >= 4, `${discarded} recorded`);
     check("footer attributes sleeping tabs to Tabby", /by Tabby/.test(breakdown) && !/MB/.test(breakdown), breakdown);
+
+    await popup.click("#undo-action");
+    await popup.waitForFunction(() => /Undone|Nothing/.test(document.querySelector("#undo-text").textContent));
+    const stillAsleep = await evalWorker(async () =>
+      (await chrome.tabs.query({ url: "http://localhost/*" })).filter(t => t.discarded).length);
+    check("undoing Hibernate inactive wakes the tabs again", stillAsleep === 0,
+      `${await popup.$eval("#undo-text", el => el.textContent)} ${stillAsleep} still asleep`);
 
     // Settings: threshold persists, then withdrawing consent deletes the data.
     await popup.click("#btn-settings");
@@ -289,6 +305,30 @@ async function taskGroupingScenario() {
     check("settings show the prototype numbers",
       /Groups created\s+2/.test(shown) && /0 of 1 \(0%\)/.test(shown) && /1 renamed/.test(shown), shown.replace(/\n/g, " | "));
 
+    // INV-3: an automatic task group can be undone from Recent changes, and
+    // its tabs are not regrouped by the next link opened from the task.
+    const taskD = await openTask("d", [1, 2]);
+    await sleep(1000);
+    await popup.bringToFront();
+    await popup.click("#settings-close");
+    await popup.click("#btn-changes");
+    await popup.waitForSelector("#changes:not(.hidden) .history-row");
+    const firstChange = await popup.$eval("#changes-list .history-row", el => el.innerText);
+    check("Recent changes lists the automatic task group first",
+      /Grouped 3 tabs as "INC-d checkout is down…"/.test(firstChange) && /automatic/.test(firstChange),
+      firstChange.replace(/\n/g, " | "));
+    await popup.click("#changes-list .history-row .btn-restore");
+    await popup.waitForFunction(() => /Undone/.test(document.querySelector("#changes-list .history-status").textContent));
+    await clickLink(taskD, 3);
+    await sleep(1000);
+    const dGroups = (await groupsNow()).filter(g => g.paths.some(p => p.includes("/d")));
+    check("an undone task group stays undone when the task opens another tab", dGroups.length === 0,
+      JSON.stringify(dGroups));
+    await popup.bringToFront();
+    await popup.click("#changes-close");
+    await popup.click("#btn-settings");
+    await popup.waitForSelector("#settings:not(.hidden)");
+
     // Switched off again: new tasks are left alone, existing groups stay.
     await popup.bringToFront();
     await popup.click("#setting-auto-group");
@@ -383,6 +423,13 @@ async function restartScenario() {
     const windowsAfterSecondClick = await run.evalWorker(() => chrome.windows.getAll()).then(w => w.length);
     check("restoring the same snapshot again asks first",
       armedText === "Restore again?" && windowsAfterSecondClick === windowsBefore + 2, armedText);
+
+    // INV-3: the restore can be taken back; it closes the tabs it reopened.
+    await popup.click("#undo-action");
+    await popup.waitForFunction(() => /Undone|Nothing/.test(document.querySelector("#undo-text").textContent));
+    const windowsAfterUndo = await run.evalWorker(() => chrome.windows.getAll()).then(w => w.length);
+    check("undoing a restore closes what it reopened", windowsAfterUndo === windowsBefore,
+      `${await popup.$eval("#undo-text", el => el.textContent)} ${windowsAfterUndo} windows`);
 
     // Once the warmup is over, saving resumes on its own, and the previous
     // session's snapshot is still in the history next to the new one.
