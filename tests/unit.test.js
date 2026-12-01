@@ -1,5 +1,5 @@
 /**
- * tests/unit.test.js — Zero-dependency unit tests for Tabby core logic.
+ * tests/unit.test.js: zero-dependency unit tests for Tabby core logic.
  * Run with: npm test
  */
 
@@ -123,15 +123,15 @@ test("deep subdomain is stripped", () => {
   assertEqual(getRootDomain("https://a.b.c.google.com"), "google.com");
 });
 
-test("country TLD com.au preserved — amazon.com.au", () => {
+test("country TLD com.au preserved: amazon.com.au", () => {
   assertEqual(getRootDomain("https://www.amazon.com.au"), "amazon.com.au");
 });
 
-test("country TLD co.uk preserved — bbc.co.uk", () => {
+test("country TLD co.uk preserved: bbc.co.uk", () => {
   assertEqual(getRootDomain("https://bbc.co.uk"), "bbc.co.uk");
 });
 
-test("subdomain + country TLD — shop.amazon.co.uk", () => {
+test("subdomain + country TLD: shop.amazon.co.uk", () => {
   assertEqual(getRootDomain("https://shop.amazon.co.uk"), "amazon.co.uk");
 });
 
@@ -392,10 +392,10 @@ test("a user group titled like a domain is not owned", () => {
 
 // ─── runHibernationCheck (filter logic) ──────────────────────────────────────
 
-console.log("\nrunHibernationCheck — filter logic");
+console.log("\nrunHibernationCheck: filter logic");
 
-const OLD  = Date.now() - 2 * 60 * 60 * 1000; // 2 hours ago — beyond threshold
-const NEW  = Date.now() - 5 * 60 * 1000;       // 5 minutes ago — within threshold
+const OLD  = Date.now() - 2 * 60 * 60 * 1000; // 2 hours ago, beyond threshold
+const NEW  = Date.now() - 5 * 60 * 1000;       // 5 minutes ago, within threshold
 const CUTOFF = Date.now() - 30 * 60 * 1000;    // 30-minute cutoff
 
 test("active tab is skipped", () => {
@@ -453,7 +453,7 @@ test("mixed tabs: only eligible ones returned", () => {
 
 // ─── saveSession (serialization) ─────────────────────────────────────────────
 
-console.log("\nsaveSession — serialization");
+console.log("\nsaveSession: serialization");
 
 const NOW = 1_700_000_000_000;
 
@@ -1250,19 +1250,27 @@ test("INV-4: only entries read back from storage with the same URL count as arch
   assertEqual(confirmArchived([{ id: "b", url: "https://other.com/" }], entries).length, 0);
 });
 
-test("the archive drops its oldest entries past the entry limit, never the new ones", () => {
-  const old = Array.from({ length: 5 }, (_, i) => ({ id: `old${i}`, url: "https://a.com/" }));
+test("a full archive keeps every archived entry and leaves out new ones past the entry limit", () => {
+  const old = Array.from({ length: 3 }, (_, i) => ({ id: `old${i}`, url: "https://a.com/" }));
   const added = [{ id: "new1" }, { id: "new2" }];
   const next = addToArchive(old, added, { entries: 4, bytes: Infinity });
-  assertEqual(JSON.stringify(next.map(e => e.id)), '["new1","new2","old0","old1"]');
-  assertEqual(addToArchive([], added, { entries: 1, bytes: Infinity }).length, 2);
+  assertEqual(JSON.stringify(next.map(e => e.id)), '["new1","old0","old1","old2"]');
+  assertEqual(addToArchive(next, [{ id: "new3" }], { entries: 4, bytes: Infinity }).length, 4, "once full, nothing new gets in");
 });
 
-test("the archive drops its oldest entries past the byte budget", () => {
-  const old = Array.from({ length: 50 }, (_, i) => ({ id: `old${i}`, url: `https://a.com/${"x".repeat(100)}` }));
-  const next = addToArchive(old, [{ id: "new" }], { entries: 1000, bytes: 2000 });
-  assert(new TextEncoder().encode(JSON.stringify(next)).length <= 2000);
-  assertEqual(next[0].id, "new");
+test("a full archive leaves out new entries past the byte budget", () => {
+  const old = Array.from({ length: 10 }, (_, i) => ({ id: `old${i}`, url: `https://a.com/${"x".repeat(100)}` }));
+  const budget = new TextEncoder().encode(JSON.stringify(old)).length + 60;
+  const next = addToArchive(old, [{ id: "small" }, { id: "big", url: "x".repeat(100) }, { id: "after" }], { entries: 1000, bytes: budget });
+  assertEqual(JSON.stringify(next.map(e => e.id).slice(0, 2)), '["small","old0"]', "stops at the first entry that does not fit");
+  assertEqual(next.length, 11, "no archived entry is dropped");
+  assert(new TextEncoder().encode(JSON.stringify(next)).length <= budget);
+});
+
+test("entries left out of a full archive are not confirmed, so their tabs stay open", () => {
+  const added = [{ id: "a", url: "https://a.com/" }, { id: "b", url: "https://b.com/" }];
+  const stored = addToArchive([{ id: "old", url: "https://o.com/" }], added, { entries: 2, bytes: Infinity });
+  assertEqual(JSON.stringify(confirmArchived(stored, added)), '["a"]');
 });
 
 test("the default archive budget leaves room under QB-3 next to snapshots", () => {

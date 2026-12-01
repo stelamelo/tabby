@@ -485,7 +485,8 @@ async function undoAction(message) {
       else await chrome.tabs.ungroup(plan.ungroup);
     }
     await Promise.allSettled(plan.wake.map(id => chrome.tabs.reload(id)));
-    if (plan.close.length > 0) await chrome.tabs.remove(plan.close);
+    // One by one, as in archiveTabs: a list fails as a whole if one tab is gone.
+    await Promise.allSettled(plan.close.map(id => chrome.tabs.remove(id)));
   }
 
   if (action.kind === "restore") {
@@ -531,9 +532,13 @@ function archiveTabs(tabIds) {
       now: Date.now(), batchId: crypto.randomUUID(), makeId: () => crypto.randomUUID(),
     });
 
+    let full = false;
     try {
       if (!(await isCollectionAllowed())) return { error: "Data storage was turned off." };
-      await chrome.storage.local.set({ [STORAGE_KEYS.archive]: addToArchive(await readArchive(), entries) });
+      const current = await readArchive();
+      const next = addToArchive(current, entries);
+      full = next.length - current.length < entries.length;
+      await chrome.storage.local.set({ [STORAGE_KEYS.archive]: next });
     } catch (err) {
       return { error: `Could not save the archive, so no tab was closed (${err.message ?? err}).` };
     }
@@ -550,7 +555,7 @@ function archiveTabs(tabIds) {
       : null;
     updateDigestBadge();
     const closedCount = closed.filter(r => r.status === "fulfilled").length;
-    return { archived: confirmed.size, kept: live.length - confirmed.size, closed: closedCount, action };
+    return { archived: confirmed.size, kept: live.length - confirmed.size, full, closed: closedCount, action };
   });
 }
 
@@ -568,32 +573,39 @@ function unarchive(entryIds, { regroup }) {
     if (windowId === undefined) windowId = (await chrome.windows.create({ focused: true })).id;
 
     const opened = [];
-    for (const entry of entries) {
-      const tab = await chrome.tabs.create({ windowId, url: entry.url, active: false });
-      opened.push({ entry, tabId: tab.id });
-    }
-
-    if (regroup) {
-      const byGroup = new Map();
-      for (const { entry, tabId } of opened) {
-        if (entry.groupName === null) continue;
-        const key = `${entry.batchId}|${entry.groupName}|${entry.groupColor}`;
-        if (!byGroup.has(key)) byGroup.set(key, { entry, tabIds: [] });
-        byGroup.get(key).tabIds.push(tabId);
+    try {
+      for (const entry of entries) {
+        const tab = await chrome.tabs.create({ windowId, url: entry.url, active: false });
+        opened.push({ entry, tabId: tab.id });
       }
-      for (const { entry, tabIds } of byGroup.values()) {
-        const groupId = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
-        await chrome.tabGroups.update(groupId, {
-          title: entry.groupName, ...(entry.groupColor && { color: entry.groupColor }),
+      if (regroup) await regroupReopened(opened, windowId);
+    } finally {
+      // Whatever is open again leaves the archive, even if a later tab or the
+      // regrouping failed, so trying again does not open it twice.
+      if (opened.length > 0) {
+        await chrome.storage.local.set({
+          [STORAGE_KEYS.archive]: removeFromArchive(await readArchive(), opened.map(o => o.entry.id)),
         });
       }
     }
-
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.archive]: removeFromArchive(await readArchive(), entries.map(e => e.id)),
-    });
     return { opened: opened.length };
   });
+}
+
+async function regroupReopened(opened, windowId) {
+  const byGroup = new Map();
+  for (const { entry, tabId } of opened) {
+    if (entry.groupName === null) continue;
+    const key = `${entry.batchId}|${entry.groupName}|${entry.groupColor}`;
+    if (!byGroup.has(key)) byGroup.set(key, { entry, tabIds: [] });
+    byGroup.get(key).tabIds.push(tabId);
+  }
+  for (const { entry, tabIds } of byGroup.values()) {
+    const groupId = await chrome.tabs.group({ tabIds, createProperties: { windowId } });
+    await chrome.tabGroups.update(groupId, {
+      title: entry.groupName, ...(entry.groupColor && { color: entry.groupColor }),
+    });
+  }
 }
 
 // entryIds null clears the whole archive (E03-R6).
@@ -700,7 +712,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
   } else {
     // Lineage gathered before switching off would be stale if it came back on.
     // Groups Tabby already made stay as they are: they are the user's now.
-    taskQueue = taskQueue.then(() => chrome.storage.session.remove(STORAGE_KEYS.taskState));
+    taskQueue = taskQueue
+      .then(() => chrome.storage.session.remove(STORAGE_KEYS.taskState))
+      .catch(err => console.error("task grouping error:", err));
   }
 });
 

@@ -480,6 +480,28 @@ async function cleanupScenario() {
     await sleep(500);
     check("clearing the archive asks once, then empties it",
       armed === "Delete all 3?" && (await archived()).length === 0, armed);
+
+    // A full archive keeps every entry it has: tabs that do not fit stay open.
+    const newTabIds = await evalWorker(async base => {
+      await chrome.storage.local.set({
+        archive: Array.from({ length: 1999 }, (_, i) => ({
+          id: `filler${i}`, url: `https://filler.test/${i}`, title: "filler",
+          groupName: null, groupColor: null, archivedAt: 1, batchId: "filler",
+        })),
+      });
+      const tabs = [];
+      for (const p of ["/full1", "/full2"]) tabs.push(await chrome.tabs.create({ url: base + p, active: false }));
+      return tabs.map(t => t.id);
+    }, BASE);
+    await sleep(500);
+    const fullResult = await popup.evaluate(ids => chrome.runtime.sendMessage({ type: "tabby:archive", tabIds: ids }), newTabIds);
+    const afterFull = await archived();
+    const stillOpen = (await webTabs()).filter(p => p.startsWith("/full"));
+    check("a full archive drops no entry and leaves the tabs that do not fit open",
+      fullResult.archived === 1 && fullResult.kept === 1 && fullResult.full === true &&
+      afterFull.length === 2000 && afterFull.filter(e => e.id.startsWith("filler")).length === 1999 &&
+      stillOpen.length === 1,
+      JSON.stringify({ ...fullResult, action: undefined, stillOpen }));
   } finally {
     await browser.close();
   }

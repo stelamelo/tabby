@@ -1,0 +1,32 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # Also downloads Chrome for Testing through puppeteer's postinstall.
+      - run: npm ci
+
+      - name: Unit tests
+        run: npm test
+
+      # Ubuntu 24.04 blocks the unprivileged user namespaces Chrome's sandbox
+      # needs. Lifting that is the documented fix and keeps the sandbox on.
+      - name: Allow the Chrome sandbox
+        run: echo 0 | sudo tee /proc/sys/kernel/apparmor_restrict_unprivileged_userns
+
+      - name: End-to-end tests
+        run: npm run test:e2e

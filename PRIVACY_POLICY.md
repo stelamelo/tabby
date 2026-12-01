@@ -1,4 +1,4 @@
-# Privacy Policy — Tabby
+# Tabby Privacy Policy
 
 **Last updated:** December 2026
 

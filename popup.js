@@ -44,7 +44,7 @@ import {
 
 const GROUP_COLOR_CSS = {
   grey:   "#5f6368",
-  gray:   "#5f6368", // alias — Chrome API uses "grey" but guard against variation
+  gray:   "#5f6368", // alias: the Chrome API says "grey", but guard against variation
   blue:   "#1a73e8",
   red:    "#d93025",
   yellow: "#f9ab00",
@@ -903,6 +903,8 @@ async function archiveSelected() {
   }
   status.textContent =
     result.kept === 0 ? `Archived ${result.archived}. Find them under Archive.`
+    : result.full
+      ? `${result.archived ? `Archived ${result.archived}. ` : ""}The archive is full, so ${result.kept} stayed open. Delete old entries under Archive to make room.`
     : result.archived === 0 ? `Nothing archived: ${result.kept} could not be saved, so they stayed open.`
     : `Archived ${result.archived}. ${result.kept} could not be saved and stayed open.`;
   offerUndo(result.action);
